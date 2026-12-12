@@ -1,0 +1,15 @@
+# Local runtime data
+ovara.sqlite3
+.cache/
+__pycache__/
+*.pyc
+.venv/
+.venv-*/
+
+# Secrets
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+*.swp
