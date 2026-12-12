@@ -18,6 +18,24 @@ let favorites = new Set();
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
+const API_BASE = String(window.OVARA_CONFIG?.apiBase || "").replace(/\/$/, "");
+
+function apiUrl(path) {
+  if (!path.startsWith("/")) return path;
+  return API_BASE ? `${API_BASE}${path}` : path;
+}
+
+function normalizePlaybackServers(servers) {
+  const keys = ["url", "proxyUrl", "dashUrl", "directUrl", "transcodeUrl", "playlistUrl"];
+  return (servers || []).map((server) => {
+    const copy = { ...server };
+    keys.forEach((key) => {
+      if (typeof copy[key] === "string" && copy[key].startsWith("/api/")) copy[key] = apiUrl(copy[key]);
+    });
+    return copy;
+  });
+}
+
 try {
   const savedFavorites = JSON.parse(localStorage.getItem("ovara-favorites") || "[]");
   if (Array.isArray(savedFavorites)) favorites = new Set(savedFavorites.filter((id) => typeof id === "string"));
@@ -32,8 +50,8 @@ function escapeHTML(value) {
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: "same-origin",
+  const response = await fetch(apiUrl(path), {
+    credentials: API_BASE ? "include" : "same-origin",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
@@ -188,7 +206,7 @@ function appendCatalogPage() {
   const page = state.visibleItems.slice(state.visibleCount, state.visibleCount + CATALOG_PAGE_SIZE);
   if (!page.length) return;
   grid.insertAdjacentHTML("beforeend", page.map((item) => {
-    const poster = item.poster_url ? `/api/artwork/${encodeURIComponent(item.id)}` : "";
+    const poster = item.poster_url ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`) : "";
     const titleText = displayTitle(item.title);
     const country = item.country || "Unassigned";
     const typeLabel = { live: "LIVE", movie: "MOVIE", series: "SERIES" }[item.content_type] || "TITLE";
@@ -241,7 +259,7 @@ async function openContent(id) {
         showToast("No playable server is currently available for this title.");
         return;
       }
-      item.servers = resolved.servers;
+      item.servers = normalizePlaybackServers(resolved.servers);
     } catch (error) {
       showToast(error.message);
       return;

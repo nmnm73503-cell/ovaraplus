@@ -8,5 +8,9 @@ services:
     envVars:
       - key: OVARA_DATA_DIR
         value: /tmp/ovara-data
+      - key: OVARA_AUTO_SYNC_ON_DEPLOY
+        value: "1"
       - key: OVARA_ADMIN_PASSWORD
         sync: false
+      - key: OVARA_WEB_ORIGIN_SUFFIXES
+        value: .vercel.app

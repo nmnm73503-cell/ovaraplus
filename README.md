@@ -1,6 +1,21 @@
 # Ovara+ Prototype
 
-**Canonical URL:** `http://127.0.0.1:8768` locally, or `http://<LAN-IP>:8768` from another device on the same network.
+## One-click deploy (GitHub)
+
+Use two GitHub **Deploy** flows: API first, then the web UI.
+
+| Step | Button | What you get |
+|------|--------|----------------|
+| 1 | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ovaraplus/ovaraplus) | API + UI on one URL. On each deploy, **Live TV** is filled from IPTV-org (merge-only) and **movies/series** from [`catalog/deploy-manifest.json`](catalog/deploy-manifest.json). |
+| 2 | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fovaraplus%2Fovaraplus&env=OVARA_API_BASE&envDescription=Your%20Render%20API%20URL%20(e.g.%20https%3A%2F%2Fovaraplus.onrender.com)&project-name=ovaraplus-web) | Static webapp only. Set **`OVARA_API_BASE`** to the Render URL from step 1 (no trailing slash). |
+
+**After Render deploy:** set `OVARA_ADMIN_PASSWORD` in the dashboard, then open your service URL. Sign in as `admin` / that password.
+
+**Add movies & series manually:** edit `catalog/deploy-manifest.json` in GitHub (or Studio → Import manifest), then press **Deploy** again on Render (or Studio → full deploy sync). New live channels are added the same way on each deploy without removing your existing rows.
+
+**Optional:** `OVARA_MOVIES_SERIES_MANIFEST_URL` — public JSON manifest URL instead of (or in addition to) the repo file.
+
+**Canonical URL (local):** `http://127.0.0.1:8768`, or `http://<LAN-IP>:8768` on your LAN.
 
 Do not use port `8765` for this implementation; it may be an older listener that does not include the live catalog and playback routes.
 
@@ -24,7 +39,7 @@ OVARA_EMBED_HOSTS="player.example.com,approved-provider.example" python3 app.py
 
 Hosts must be exact hostnames and stream links must use HTTPS. The current SQLite database keeps the existing admin credentials; changing environment values does not reset an already-created admin.
 
-## Deploy
+## Deploy (advanced)
 
 **Docker (VPS or any host with Docker):**
 

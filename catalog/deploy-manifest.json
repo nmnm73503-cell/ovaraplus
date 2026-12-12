@@ -1,0 +1,24 @@
+{
+  "movies": [
+    {
+      "id": "sample-movie-1",
+      "title": "Sample Movie",
+      "category": "Drama",
+      "country": "US",
+      "description": "Edit catalog/deploy-manifest.json in Git, then redeploy the API to add or update movies.",
+      "poster_url": "",
+      "servers": []
+    }
+  ],
+  "series": [
+    {
+      "id": "sample-series-1",
+      "title": "Sample Series",
+      "category": "Drama",
+      "country": "US",
+      "description": "Add series here with optional stream URLs, or attach links later in Studio.",
+      "poster_url": "",
+      "servers": []
+    }
+  ]
+}

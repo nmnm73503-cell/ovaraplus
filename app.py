@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import socket
 import subprocess
+import threading
 import base64
 import select
 import tempfile
@@ -60,6 +61,19 @@ DRAMA_AES_KEY = os.environ.get("DRAMA_AES_KEY", "43fc9b1a3f854049").strip()
 DRAMA_CODE = os.environ.get("DRAMA_CODE", "202122").strip()
 DRAMA_MODE = os.environ.get("DRAMA_MODE", "1") == "1"
 IPTV_ORG_PLAYLIST_URL = "https://iptv-org.github.io/iptv/index.m3u"
+AUTO_SYNC_ON_DEPLOY = os.environ.get("OVARA_AUTO_SYNC_ON_DEPLOY", "1").strip() != "0"
+DEPLOY_MANIFEST_PATH = os.environ.get("OVARA_DEPLOY_MANIFEST_PATH", "catalog/deploy-manifest.json").strip()
+DEPLOY_SYNC_SECRET = os.environ.get("OVARA_DEPLOY_SYNC_SECRET", "").strip()
+ALLOWED_WEB_ORIGINS = {
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("OVARA_WEB_ORIGINS", "").split(",")
+    if origin.strip()
+}
+ALLOWED_WEB_ORIGIN_SUFFIXES = tuple(
+    suffix.strip().lower()
+    for suffix in os.environ.get("OVARA_WEB_ORIGIN_SUFFIXES", ".vercel.app,.onrender.com").split(",")
+    if suffix.strip()
+)
 CONTENT_TYPES = {"live", "movie", "series"}
 COUNTRY_NAMES = {
     "AE": "United Arab Emirates", "BH": "Bahrain", "DZ": "Algeria", "EG": "Egypt",
@@ -263,6 +277,10 @@ def initialize_db():
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 expires_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
         content_columns = {row[1] for row in db.execute("PRAGMA table_info(content)")}
@@ -294,7 +312,7 @@ def initialize_db():
         if "username" not in user_columns:
             db.execute("ALTER TABLE users ADD COLUMN username TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_username_unique ON users(username)")
-        if db.execute("SELECT COUNT(*) FROM content").fetchone()[0] == 0:
+        if db.execute("SELECT COUNT(*) FROM content").fetchone()[0] == 0 and not AUTO_SYNC_ON_DEPLOY:
             samples = [
                 ("demo-1", "Midnight Signals", "Series", "A demo title for the Ovara+ catalog.", [{"name": "Demo server 1", "url": "https://player.example.com/embed/demo-1"}]),
                 ("demo-2", "The Blue Meridian", "Film", "Sample content only. Replace with licensed catalog data.", [{"name": "Demo server 1", "url": "https://player.example.com/embed/demo-2"}]),
@@ -686,6 +704,207 @@ def merge_playlist_catalog(db, normalized, duplicates=0):
     return imported, duplicates, total
 
 
+def sync_state_get(db, key, default=""):
+    row = db.execute("SELECT value FROM sync_state WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def sync_state_set(db, key, value):
+    db.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+
+
+def system_admin_id(db):
+    row = db.execute("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").fetchone()
+    return row["id"] if row else None
+
+
+def deploy_manifest_sources():
+    sources = []
+    if DEPLOY_MANIFEST_PATH:
+        manifest_path = Path(DEPLOY_MANIFEST_PATH)
+        if not manifest_path.is_absolute():
+            manifest_path = ROOT / manifest_path
+        if manifest_path.is_file():
+            sources.append(("file", str(manifest_path)))
+    manifest_url = os.environ.get("OVARA_MOVIES_SERIES_MANIFEST_URL", "").strip()
+    if manifest_url:
+        sources.append(("url", manifest_url))
+    return sources
+
+
+def load_deploy_manifest_payload(source_kind, source_value):
+    if source_kind == "file":
+        path = Path(source_value)
+        return json.loads(path.read_text(encoding="utf-8"))
+    if source_kind == "url":
+        url = valid_public_url(source_value)
+        if not url:
+            raise ValueError("Movies/series manifest URL must be public HTTP or HTTPS.")
+        request = urllib.request.Request(url, headers={"User-Agent": "OvaraPlus/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read(10 * 1024 * 1024).decode("utf-8"))
+    raise ValueError("Unknown deploy manifest source.")
+
+
+def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manifest import"):
+    records = manifest_records(payload)
+    imported = 0
+    updated = 0
+    skipped = 0
+    for entry, collection in records:
+        if not isinstance(entry, dict):
+            skipped += 1
+            continue
+        title = str(entry.get("title") or entry.get("name") or "").strip()[:200]
+        content_type = infer_content_type(
+            entry.get("content_type") or entry.get("media_type") or entry.get("type") or entry.get("category"),
+            str(entry.get("id") or ""),
+            str(entry.get("collection") or collection),
+        )
+        if content_type == "live" and not any(
+            key in entry
+            for key in ("content_type", "type", "collection", "servers", "links", "stream_url", "embed_url", "url")
+        ):
+            skipped += 1
+            continue
+        if not title:
+            skipped += 1
+            continue
+        category = str(
+            entry.get("category") or entry.get("genre") or {"movie": "Movies", "series": "Series", "live": "Live TV"}[content_type]
+        ).strip()[:60]
+        country = normalize_country(entry.get("country") or entry.get("region") or "")
+        poster_value = entry.get("poster_url") or entry.get("poster") or entry.get("thumbnail") or entry.get("image") or ""
+        if isinstance(poster_value, dict):
+            poster_value = poster_value.get("url") or poster_value.get("src") or ""
+        poster_url = valid_public_url(poster_value)
+        description = str(entry.get("description") or "")[:1000]
+        raw_servers = entry.get("servers") or entry.get("links") or entry.get("streams")
+        if not isinstance(raw_servers, list):
+            raw_servers = []
+            for key in ("stream_url", "embed_url", "source_url", "url"):
+                value = entry.get(key)
+                if value:
+                    raw_servers.append(value)
+        servers = []
+        for index, raw_server in enumerate(raw_servers[:10], start=1):
+            if isinstance(raw_server, dict):
+                name = str(raw_server.get("name") or raw_server.get("label") or f"Server {index}")[:60]
+                url = valid_public_url(raw_server.get("url") or raw_server.get("source_url") or "")
+            else:
+                name = f"Server {index}"
+                url = valid_public_url(raw_server)
+            if url:
+                servers.append({"name": name, "url": url})
+        external_id = str(entry.get("id") or entry.get("slug") or "").strip()[:160]
+        content_id = "media-" + hashlib.sha256(
+            (content_type + ":" + (external_id or title.lower())).encode("utf-8")
+        ).hexdigest()[:24]
+        existing = db.execute("SELECT id FROM content WHERE id = ?", (content_id,)).fetchone()
+        if existing:
+            db.execute(
+                """UPDATE content SET title=?, category=?, description=?, servers_json=?,
+                   content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
+                (title, category, description, json.dumps(servers), content_type, country, poster_url, content_id),
+            )
+            updated += 1
+        else:
+            db.execute(
+                """INSERT INTO content
+                   (id, title, category, description, servers_json, content_type, country, poster_url, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                (content_id, title, category, description, json.dumps(servers), content_type, country, poster_url),
+            )
+            imported += 1
+    if admin_user_id:
+        db.execute(
+            "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (admin_user_id, "manifest-import", audit_action, f"Imported {imported}; updated {updated}; skipped {skipped}", now_iso()),
+        )
+    return {"imported": imported, "updated": updated, "skipped": skipped}
+
+
+def sync_iptv_org_into_db(db, admin_user_id=None):
+    normalized, playlist_duplicates = iptv_org_catalog()
+    imported, playlist_duplicates, total = merge_playlist_catalog(db, normalized, playlist_duplicates)
+    if admin_user_id and normalized:
+        db.execute(
+            "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                admin_user_id,
+                normalized[0][0],
+                "IPTV-org playlist sync",
+                f"Imported {imported} channels; skipped {playlist_duplicates} duplicates",
+                now_iso(),
+            ),
+        )
+    return {"imported": imported, "duplicates": playlist_duplicates, "total": total}
+
+
+def run_deploy_catalog_sync():
+    summary = {"started_at": now_iso(), "live": None, "movies_series": [], "manifest_sources": []}
+    with connect_db() as db:
+        admin_id = system_admin_id(db)
+        sync_state_set(db, "deploy_sync_running", "1")
+        sync_state_set(db, "deploy_sync_started_at", summary["started_at"])
+    try:
+        with connect_db() as db:
+            admin_id = system_admin_id(db)
+            try:
+                summary["live"] = sync_iptv_org_into_db(db, admin_id)
+            except Exception as error:
+                summary["live"] = {"error": str(error)}
+            for source_kind, source_value in deploy_manifest_sources():
+                label = source_value
+                summary["manifest_sources"].append(label)
+                try:
+                    payload = load_deploy_manifest_payload(source_kind, source_value)
+                    result = import_manifest_payload(db, payload, admin_id, audit_action="Deploy manifest import")
+                    summary["movies_series"].append({"source": label, **result})
+                except Exception as error:
+                    summary["movies_series"].append({"source": label, "error": str(error)})
+            type_counts = {
+                row["content_type"]: row["count"]
+                for row in db.execute(
+                    "SELECT content_type, COUNT(*) AS count FROM content WHERE enabled = 1 GROUP BY content_type"
+                )
+            }
+            summary["content_counts"] = {kind: type_counts.get(kind, 0) for kind in ("live", "movie", "series")}
+            summary["finished_at"] = now_iso()
+            sync_state_set(db, "deploy_sync_running", "0")
+            sync_state_set(db, "deploy_sync_last_at", summary["finished_at"])
+            sync_state_set(db, "deploy_sync_last_summary", json.dumps(summary))
+        print("[deploy-sync] completed", json.dumps(summary["content_counts"]), flush=True)
+    except Exception as error:
+        with connect_db() as db:
+            sync_state_set(db, "deploy_sync_running", "0")
+            sync_state_set(db, "deploy_sync_last_error", str(error))
+        print("[deploy-sync] failed:", error, flush=True)
+        raise
+    return summary
+
+
+def start_deploy_catalog_sync_background():
+    if not AUTO_SYNC_ON_DEPLOY:
+        return
+    if any(deploy_manifest_sources()) or IPTV_ORG_PLAYLIST_URL:
+        thread = threading.Thread(target=run_deploy_catalog_sync, name="deploy-catalog-sync", daemon=True)
+        thread.start()
+        print("[deploy-sync] started in background (IPTV-org + deploy manifest).", flush=True)
+
+
+def authorize_deploy_hook(handler):
+    if not DEPLOY_SYNC_SECRET:
+        return False
+    authorization = handler.headers.get("Authorization", "")
+    if authorization == "Bearer " + DEPLOY_SYNC_SECRET:
+        return True
+    return handler.headers.get("X-Deploy-Sync-Secret", "") == DEPLOY_SYNC_SECRET
+
+
 def resolve_drama_channel(channel_id):
     live_url, redirect_url = drama_settings()
     payload = drama_post(live_url + "glasbi", drama_base_payload({"id": channel_id}))
@@ -1054,12 +1273,42 @@ class OvaraHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
 
+    def session_cookie_suffix(self, max_age):
+        cors_origin = self.cors_origin()
+        host = self.headers.get("Host", "")
+        cross_site = bool(cors_origin and urlparse(cors_origin).netloc != host)
+        if cross_site:
+            return f"Path=/; HttpOnly; Secure; SameSite=None; Max-Age={max_age}"
+        return f"Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+
+    def cors_origin(self):
+        origin = self.headers.get("Origin", "")
+        if not origin:
+            return None
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        if parsed.netloc == self.headers.get("Host"):
+            return origin
+        normalized = origin.rstrip("/")
+        if normalized in ALLOWED_WEB_ORIGINS:
+            return origin
+        host = parsed.netloc.lower()
+        if any(host == suffix.lstrip(".") or host.endswith(suffix) for suffix in ALLOWED_WEB_ORIGIN_SUFFIXES):
+            return origin
+        return None
+
     def send_json(self, status, payload, headers=None):
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        cors_origin = self.cors_origin()
+        if cors_origin:
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
         if headers:
             for key, value in headers.items():
                 self.send_header(key, value)
@@ -1111,9 +1360,25 @@ class OvaraHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        parsed = urlparse(origin)
-        host = parsed.netloc
-        return parsed.scheme in ("http", "https") and host == self.headers.get("Host")
+        return self.cors_origin() is not None
+
+    def do_OPTIONS(self):
+        cors_origin = self.cors_origin()
+        if not cors_origin:
+            self.send_response(403)
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", cors_origin)
+        self.send_header("Access-Control-Allow-Credentials", "true")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization, X-Deploy-Sync-Secret",
+        )
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.send_header("Vary", "Origin")
+        self.end_headers()
 
     def do_GET(self):
         path = unquote(urlparse(self.path).path)
@@ -1236,6 +1501,20 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     servers_json = item.pop("servers_json")
                     item["servers"] = json.loads(servers_json) if active else []
                     catalog.append(item)
+            with connect_db() as db:
+                deploy_sync = {
+                    "auto_on_deploy": AUTO_SYNC_ON_DEPLOY,
+                    "running": sync_state_get(db, "deploy_sync_running", "0") == "1",
+                    "last_at": sync_state_get(db, "deploy_sync_last_at", ""),
+                    "manifest_path": DEPLOY_MANIFEST_PATH,
+                    "manifest_sources": [source[1] for source in deploy_manifest_sources()],
+                }
+                summary_raw = sync_state_get(db, "deploy_sync_last_summary", "")
+                if summary_raw:
+                    try:
+                        deploy_sync["last_summary"] = json.loads(summary_raw)
+                    except json.JSONDecodeError:
+                        deploy_sync["last_summary"] = None
             return self.send_json(200, {
                 "user": user,
                 "has_access": active,
@@ -1243,6 +1522,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "content_counts": content_counts,
                 "plans": PLANS,
                 "demo": True,
+                "deploy_sync": deploy_sync,
             })
         if path.startswith("/api/content/") and path.endswith("/play"):
             user = self.require_user()
@@ -1376,6 +1656,21 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         "SELECT content_type, COUNT(*) AS count FROM content WHERE enabled = 1 GROUP BY content_type"
                     )
                 }
+            with connect_db() as db:
+                summary_raw = sync_state_get(db, "deploy_sync_last_summary", "")
+                deploy_sync = {
+                    "auto_on_deploy": AUTO_SYNC_ON_DEPLOY,
+                    "running": sync_state_get(db, "deploy_sync_running", "0") == "1",
+                    "last_at": sync_state_get(db, "deploy_sync_last_at", ""),
+                    "manifest_path": DEPLOY_MANIFEST_PATH,
+                    "manifest_url": os.environ.get("OVARA_MOVIES_SERIES_MANIFEST_URL", ""),
+                    "manifest_sources": [source[1] for source in deploy_manifest_sources()],
+                }
+                if summary_raw:
+                    try:
+                        deploy_sync["last_summary"] = json.loads(summary_raw)
+                    except json.JSONDecodeError:
+                        deploy_sync["last_summary"] = None
             return self.send_json(200, {
                 "configured": bool(FGCODE_API_URL),
                 "code": FGCODE_CODE,
@@ -1388,6 +1683,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "host_allowlist": sorted(ALLOWED_EMBED_HOSTS),
                 "catalog_count": count,
                 "content_counts": {kind: type_counts.get(kind, 0) for kind in ("live", "movie", "series")},
+                "deploy_sync": deploy_sync,
             })
         if path.startswith("/api/"):
             return self.send_json(404, {"error": "API route not found."})
@@ -1435,7 +1731,9 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 with connect_db() as db:
                     db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
-            return self.send_json(200, {"ok": True}, {"Set-Cookie": "ovara_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
+            return self.send_json(200, {"ok": True}, {
+                "Set-Cookie": f"ovara_session=; {self.session_cookie_suffix(0)}"
+            })
         if path == "/api/admin/content":
             user = self.require_user("admin")
             if not user:
@@ -1481,120 +1779,42 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         payload = json.loads(response.read(10 * 1024 * 1024).decode("utf-8"))
                 else:
                     payload = entries
-                records = manifest_records(payload)
-
-                imported = 0
-                updated = 0
-                skipped = 0
                 with connect_db() as db:
-                    for entry, collection in records:
-                        if not isinstance(entry, dict):
-                            skipped += 1
-                            continue
-                        title = str(entry.get("title") or entry.get("name") or "").strip()[:200]
-                        content_type = infer_content_type(
-                            entry.get("content_type") or entry.get("media_type") or entry.get("type") or entry.get("category"),
-                            str(entry.get("id") or ""),
-                            str(entry.get("collection") or collection),
-                        )
-                        if content_type == "live" and not any(
-                            key in entry for key in ("content_type", "type", "collection", "servers", "links", "stream_url", "embed_url", "url")
-                        ):
-                            skipped += 1
-                            continue
-                        if not title:
-                            skipped += 1
-                            continue
-                        category = str(
-                            entry.get("category") or entry.get("genre") or {"movie": "Movies", "series": "Series", "live": "Live TV"}[content_type]
-                        ).strip()[:60]
-                        country = normalize_country(entry.get("country") or entry.get("region") or "")
-                        poster_value = entry.get("poster_url") or entry.get("poster") or entry.get("thumbnail") or entry.get("image") or ""
-                        if isinstance(poster_value, dict):
-                            poster_value = poster_value.get("url") or poster_value.get("src") or ""
-                        poster_url = valid_public_url(poster_value)
-                        description = str(entry.get("description") or "")[:1000]
-                        raw_servers = entry.get("servers") or entry.get("links") or entry.get("streams")
-                        if not isinstance(raw_servers, list):
-                            raw_servers = []
-                            for key in ("stream_url", "embed_url", "source_url", "url"):
-                                value = entry.get(key)
-                                if value:
-                                    raw_servers.append(value)
-                        servers = []
-                        for index, raw_server in enumerate(raw_servers[:10], start=1):
-                            if isinstance(raw_server, dict):
-                                name = str(raw_server.get("name") or raw_server.get("label") or f"Server {index}")[:60]
-                                url = valid_public_url(raw_server.get("url") or raw_server.get("source_url") or "")
-                            else:
-                                name = f"Server {index}"
-                                url = valid_public_url(raw_server)
-                            if url:
-                                servers.append({"name": name, "url": url})
-                        external_id = str(entry.get("id") or entry.get("slug") or "").strip()[:160]
-                        content_id = "media-" + hashlib.sha256(
-                            (content_type + ":" + (external_id or title.lower())).encode("utf-8")
-                        ).hexdigest()[:24]
-                        existing = db.execute("SELECT id FROM content WHERE id = ?", (content_id,)).fetchone()
-                        if existing:
-                            db.execute(
-                                """UPDATE content SET title=?, category=?, description=?, servers_json=?,
-                                   content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
-                                (title, category, description, json.dumps(servers), content_type, country, poster_url, content_id),
-                            )
-                            updated += 1
-                        else:
-                            db.execute(
-                                """INSERT INTO content
-                                   (id, title, category, description, servers_json, content_type, country, poster_url, enabled)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                                (content_id, title, category, description, json.dumps(servers), content_type, country, poster_url),
-                            )
-                            imported += 1
-                    db.execute(
-                        "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-                        (user["id"], "manifest-import", "Manifest import", f"Imported {imported}; updated {updated}; skipped {skipped}", now_iso()),
-                    )
+                    result = import_manifest_payload(db, payload, user["id"])
             except (ValueError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as error:
                 return self.send_json(400, {"error": str(error) or "Manifest import failed."})
             except Exception as error:
                 return self.send_json(502, {"error": "Manifest import failed: " + str(error)})
-            return self.send_json(200, {
-                "ok": True,
-                "imported": imported,
-                "updated": updated,
-                "skipped": skipped,
-            })
+            return self.send_json(200, {"ok": True, **result})
         if path == "/api/admin/catalog/sync":
             user = self.require_user("admin")
             if not user:
                 return
             try:
-                normalized, playlist_duplicates = iptv_org_catalog()
                 with connect_db() as db:
-                    imported, playlist_duplicates, total = merge_playlist_catalog(
-                        db, normalized, playlist_duplicates
-                    )
-                    db.execute(
-                        "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-                        (
-                            user["id"],
-                            normalized[0][0] if normalized else None,
-                            "IPTV-org playlist sync",
-                            f"Imported {imported} channels; skipped {playlist_duplicates} duplicates",
-                            now_iso(),
-                        ),
-                    )
-                return self.send_json(200, {
-                    "ok": True,
-                    "imported": imported,
-                    "duplicates": playlist_duplicates,
-                    "total": total,
-                })
+                    result = sync_iptv_org_into_db(db, user["id"])
+                return self.send_json(200, {"ok": True, **result})
             except ValueError as error:
                 return self.send_json(400, {"error": str(error)})
             except Exception as error:
                 return self.send_json(502, {"error": "Catalog sync failed: " + str(error)})
+        if path == "/api/admin/catalog/deploy-sync":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                if sync_state_get(db, "deploy_sync_running", "0") == "1":
+                    return self.send_json(409, {"error": "Deploy catalog sync is already running."})
+            threading.Thread(target=run_deploy_catalog_sync, name="deploy-catalog-sync", daemon=True).start()
+            return self.send_json(202, {"ok": True, "status": "started"})
+        if path == "/api/hooks/deploy-sync":
+            if not authorize_deploy_hook(self):
+                return self.send_json(401, {"error": "Deploy hook not authorized."})
+            with connect_db() as db:
+                if sync_state_get(db, "deploy_sync_running", "0") == "1":
+                    return self.send_json(409, {"error": "Deploy catalog sync is already running."})
+            threading.Thread(target=run_deploy_catalog_sync, name="deploy-catalog-sync", daemon=True).start()
+            return self.send_json(202, {"ok": True, "status": "started"})
         if path == "/api/demo/subscribe":
             user = self.require_user()
             if not user:
@@ -1875,7 +2095,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     (token_hash, user["id"], expires_at),
                 )
         return self.send_json(200, {"user": user}, {
-            "Set-Cookie": f"ovara_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+            "Set-Cookie": f"ovara_session={token}; {self.session_cookie_suffix(max_age)}"
         })
 
     def serve_static(self, path):
@@ -1903,6 +2123,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     initialize_db()
+    start_deploy_catalog_sync_background()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
     port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))
     display_host = host
