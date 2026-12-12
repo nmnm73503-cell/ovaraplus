@@ -9,8 +9,6 @@ A local-first, streaming-style prototype for Ovara+: separate Live TV, Movies, S
 ## Run locally
 
 ```bash
-git clone https://github.com/<your-user>/ovaraplus.git
-cd ovaraplus
 python3 app.py
 ```
 
