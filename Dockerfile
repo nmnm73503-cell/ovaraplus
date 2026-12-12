@@ -1,0 +1,19 @@
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ffmpeg openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY app.py app.js index.html styles.css ./
+
+ENV OVARA_HOST=0.0.0.0
+ENV OVARA_DATA_DIR=/data
+
+EXPOSE 8768
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python3 -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', os.environ.get('OVARA_PORT', '8768')) + '/api/health')"
+
+CMD ["python3", "app.py"]

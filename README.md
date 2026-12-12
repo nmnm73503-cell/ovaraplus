@@ -24,6 +24,27 @@ OVARA_EMBED_HOSTS="player.example.com,approved-provider.example" python3 app.py
 
 Hosts must be exact hostnames and stream links must use HTTPS. The current SQLite database keeps the existing admin credentials; changing environment values does not reset an already-created admin.
 
+## Deploy
+
+**Docker (VPS or any host with Docker):**
+
+```bash
+export OVARA_ADMIN_PASSWORD='your-secure-password'
+docker compose up -d --build
+```
+
+Open `http://<host>:8768`. Data persists in the `ovara-data` volume.
+
+**Render (from GitHub):**
+
+1. In [Render](https://render.com), **New → Blueprint** and connect `https://github.com/ovaraplus/ovaraplus`.
+2. Set `OVARA_ADMIN_PASSWORD` when prompted (required on a fresh database).
+3. Deploy; health check uses `GET /api/health`.
+
+The free Render plan uses ephemeral disk (`/tmp/ovara-data`); catalog and accounts reset on redeploy unless you add a persistent disk on a paid plan and set `OVARA_DATA_DIR` to the mount path.
+
+Set `PORT` (or `OVARA_PORT`) on PaaS hosts; the server binds to that port automatically.
+
 ## Catalog and app readiness
 
 The local catalog started with 92 live-TV entries, 0 movies, and 0 series. Counts are read from the database and shown in the navigation and Studio. The app uses supplied channel artwork, groups channels by country where metadata allows, and marks missing country metadata as unassigned rather than guessing. Studio can add entries and manage a title, type, country, artwork URL, published state, and up to 10 approved HTTPS links.

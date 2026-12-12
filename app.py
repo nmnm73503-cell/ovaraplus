@@ -25,10 +25,12 @@ import urllib.parse
 
 
 ROOT = Path(__file__).resolve().parent
-DATABASE = ROOT / "ovara.sqlite3"
+DATA_DIR = Path(os.environ.get("OVARA_DATA_DIR", str(ROOT)))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATABASE = DATA_DIR / "ovara.sqlite3"
 SESSIONS = {}
 MEDIA_SOURCES = {}
-ARTWORK_CACHE = ROOT / ".cache" / "artwork"
+ARTWORK_CACHE = DATA_DIR / ".cache" / "artwork"
 ARTWORK_CACHE.mkdir(parents=True, exist_ok=True)
 SESSION_SECONDS = 8 * 60 * 60
 REMEMBER_SESSION_SECONDS = 30 * 24 * 60 * 60
@@ -1902,7 +1904,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     initialize_db()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
-    port = int(os.environ.get("OVARA_PORT", "8768"))
+    port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))
     display_host = host
     if host == "0.0.0.0":
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
