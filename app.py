@@ -61,6 +61,7 @@ DRAMA_AES_KEY = os.environ.get("DRAMA_AES_KEY", "43fc9b1a3f854049").strip()
 DRAMA_CODE = os.environ.get("DRAMA_CODE", "202122").strip()
 DRAMA_MODE = os.environ.get("DRAMA_MODE", "1") == "1"
 IPTV_ORG_PLAYLIST_URL = "https://iptv-org.github.io/iptv/index.m3u"
+MOVIEBOX_SYNC = bool(os.environ.get("OVARA_MOVIEBOX_API", "").strip())
 AUTO_SYNC_ON_DEPLOY = os.environ.get("OVARA_AUTO_SYNC_ON_DEPLOY", "1").strip() != "0"
 DEPLOY_MANIFEST_PATH = os.environ.get("OVARA_DEPLOY_MANIFEST_PATH", "catalog/deploy-manifest.json").strip()
 DEPLOY_SYNC_SECRET = os.environ.get("OVARA_DEPLOY_SYNC_SECRET", "").strip()
@@ -142,34 +143,408 @@ def infer_content_type(value, content_id="", collection=""):
     return "live"
 
 
+def _entry_title(entry, index=0):
+    if isinstance(entry, str):
+        text = entry.strip()
+        if not text:
+            return f"Item {index + 1}"
+        if "://" in text:
+            path = unquote(urlparse(text).path or "")
+            base = Path(path).name or text
+            return (base[:200] or f"Item {index + 1}")
+        return text[:200]
+    if not isinstance(entry, dict):
+        return f"Item {index + 1}"
+    for key in (
+        "title", "name", "channel_name", "label", "display_name", "displayName",
+        "movie_name", "show_name", "original_title", "originalTitle", "caption", "tvg-name",
+    ):
+        value = entry.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()[:200]
+    for key in ("id", "slug", "code", "key"):
+        value = entry.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()[:200]
+    for key in ("stream_url", "embed_url", "source_url", "url", "link", "src", "file"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return _entry_title(value, index)
+        if isinstance(value, dict):
+            nested = value.get("url") or value.get("src") or value.get("file")
+            if nested:
+                return _entry_title(str(nested), index)
+    return f"Item {index + 1}"
+
+
+def _is_playable_media_url(url):
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    path = (parsed.path or "").lower()
+    blocked_hosts = (
+        "imdb.com", "www.imdb.com", "strem.io", "www.strem.io",
+        "www.themoviedb.org", "themoviedb.org", "trakt.tv", "www.trakt.tv",
+    )
+    if host in blocked_hosts or host.endswith(".strem.io"):
+        return False
+    if any(path.endswith(ext) for ext in (".html", ".htm")) and not any(
+        token in path for token in ("/playlist", "/manifest", "/stream", "/play", "/embed", "/video")
+    ):
+        return False
+    return True
+
+
+def _extract_entry_servers(entry):
+    raw_servers = entry.get("servers") or entry.get("streams")
+    if not isinstance(raw_servers, list):
+        raw_servers = []
+    for key in ("stream_url", "embed_url", "source_url", "playback_url", "video_url"):
+        value = entry.get(key)
+        if value:
+            raw_servers.append(value)
+    for key in ("url", "link", "src", "file", "links"):
+        value = entry.get(key)
+        if key == "links" and isinstance(value, list):
+            raw_servers.extend(value)
+        elif isinstance(value, (str, dict)):
+            raw_servers.append(value)
+
+    servers = []
+    for server_index, raw_server in enumerate(raw_servers[:20], start=1):
+        if isinstance(raw_server, dict):
+            name = str(
+                raw_server.get("name") or raw_server.get("label") or raw_server.get("title") or f"Server {server_index}"
+            )[:60]
+            candidate = (
+                raw_server.get("url")
+                or raw_server.get("source_url")
+                or raw_server.get("src")
+                or raw_server.get("file")
+                or raw_server.get("externalUrl")
+                or ""
+            )
+        else:
+            name = f"Server {server_index}"
+            candidate = raw_server
+        url = valid_public_url(candidate)
+        if not url or not _is_playable_media_url(url):
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", name or ""):
+            name = f"Server {server_index}"
+        servers.append({"name": name[:60], "url": url})
+    return servers[:10]
+
+
+def _normalize_entry(entry, index=0):
+    if isinstance(entry, str):
+        url = valid_public_url(entry) or entry.strip()
+        return {"title": _entry_title(entry, index), "url": url, "stream_url": url}
+    if not isinstance(entry, dict):
+        return None
+    normalized = dict(entry)
+    if not normalized.get("title") and normalized.get("name"):
+        normalized["title"] = normalized.get("name")
+    entry_type = str(normalized.get("type") or "").lower()
+    if not normalized.get("content_type") and entry_type in ("movie", "series", "tv", "channel"):
+        normalized["content_type"] = {
+            "movie": "movie",
+            "series": "series",
+            "tv": "series",
+            "channel": "live",
+        }.get(entry_type, entry_type)
+    if not normalized.get("poster_url"):
+        normalized["poster_url"] = (
+            normalized.get("poster")
+            or normalized.get("posterURL")
+            or normalized.get("background")
+            or normalized.get("logo")
+            or ""
+        )
+    if not normalized.get("id"):
+        normalized["id"] = normalized.get("imdb_id") or normalized.get("imdbId") or normalized.get("_id") or ""
+    if not normalized.get("description"):
+        normalized["description"] = (
+            normalized.get("overview") or normalized.get("plot") or normalized.get("summary") or ""
+        )
+    normalized["title"] = _entry_title(normalized, index)
+    return normalized
+
+
+def _collection_hint(path):
+    label = str(path or "").lower()
+    if "metas" == label or label.endswith(".metas") or label == "meta":
+        return ""
+    if any(term in label for term in ("movie", "film", "vod")):
+        return "movies"
+    if any(term in label for term in ("series", "show", "tv", "episode")):
+        return "series"
+    if any(term in label for term in ("live", "channel")):
+        return "live_tv"
+    return path.strip(".") if isinstance(path, str) else ""
+
+
+def _collect_manifest_lists(payload, path=""):
+    """Pull every useful list from a JSON payload (dicts or URL strings)."""
+    found = []
+    if isinstance(payload, list):
+        if not payload:
+            return found
+        sample = payload[: min(len(payload), 30)]
+        dict_like = sum(1 for item in sample if isinstance(item, dict))
+        str_like = sum(1 for item in sample if isinstance(item, str) and item.strip())
+        if dict_like >= max(1, len(sample) // 2) or str_like >= max(1, len(sample) // 2):
+            usable = []
+            for index, item in enumerate(payload):
+                normalized = _normalize_entry(item, index)
+                if normalized:
+                    usable.append(normalized)
+            if usable:
+                found.append((_collection_hint(path), usable))
+                return found
+        for index, item in enumerate(payload):
+            found.extend(_collect_manifest_lists(item, f"{path}.{index}" if path else str(index)))
+        return found
+    if isinstance(payload, dict):
+        preferred = (
+            "movies", "series", "metas", "meta", "content", "items", "titles", "data",
+            "channels", "live_tv", "results", "entries", "shows", "films",
+            "list", "rows", "records", "vod", "streams",
+        )
+        for key in preferred:
+            value = payload.get(key)
+            if isinstance(value, list):
+                found.extend(_collect_manifest_lists(value, key))
+        if found:
+            return found
+        # Single object that itself looks like one entry.
+        if _entry_title(payload) != "Item 1" or any(
+            payload.get(key) for key in ("stream_url", "embed_url", "url", "link", "servers", "streams")
+        ):
+            normalized = _normalize_entry(payload, 0)
+            if normalized:
+                found.append((_collection_hint(path), [normalized]))
+                return found
+        for key, value in payload.items():
+            if key in preferred:
+                continue
+            if isinstance(value, (dict, list)):
+                found.extend(_collect_manifest_lists(value, f"{path}.{key}" if path else str(key)))
+    return found
+
+
+def _is_hls_media_playlist(text):
+    head = str(text or "")[:8000]
+    return any(
+        marker in head
+        for marker in (
+            "#EXT-X-STREAM-INF",
+            "#EXT-X-TARGETDURATION",
+            "#EXT-X-MEDIA-SEQUENCE",
+            "#EXT-X-MAP:",
+            "#EXT-X-KEY:",
+        )
+    )
+
+
+def _is_junk_catalog_title(title):
+    text = str(title or "").strip()
+    if not text:
+        return True
+    lower = text.lower()
+    path = lower.split("?", 1)[0]
+    if any(token in lower for token in ("/manifest/", "/hls/", "/playlist/", "/segment", "variant/")):
+        return True
+    if path.endswith((".ts", ".m4s", ".aac", ".vtt", ".m3u8", ".m3u", ".mpd")):
+        return True
+    if re.search(r"(^|/)(seg|segment|chunk|init|playlist|index|mono|master)[_-]?\d*\.(ts|m4s|m3u8?)\b", lower):
+        return True
+    if re.fullmatch(r"\d+\.(ts|m3u8?|m4s)", path):
+        return True
+    if lower.startswith("../") or lower.startswith("./") or lower.startswith("/hls/"):
+        return True
+    return False
+
+
+def _single_hls_catalog_entry(source_url="", fallback_title="HLS stream"):
+    play_url = str(source_url or "").strip()
+    label = _entry_title(play_url or fallback_title, 0)
+    if label in ("Item 1",) or _is_junk_catalog_title(label):
+        path = unquote(urlparse(play_url).path or "")
+        parts = [
+            part for part in path.split("/")
+            if part and part.lower() not in ("cdn", "playlist.m3u8", "playlist", "index.m3u8", "master.m3u8")
+        ]
+        label = parts[-1].replace("-", " ").replace("_", " ") if parts else fallback_title
+        if _is_junk_catalog_title(label):
+            label = fallback_title
+    return [{
+        "title": str(label)[:200],
+        "content_type": "live",
+        "category": "Live TV",
+        "url": play_url,
+        "stream_url": play_url,
+        "servers": [{"name": "HLS", "url": play_url}] if play_url else [],
+    }]
+
+
+def parse_m3u_catalog(text, source_url=""):
+    # HLS media/master playlists must stay one catalog row. Never explode segments into Movies.
+    if _is_hls_media_playlist(text):
+        return _single_hls_catalog_entry(source_url, "HLS stream")
+
+    entries = []
+    title = None
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            comma = line.find(",")
+            title = line[comma + 1:].strip() if comma >= 0 else None
+            continue
+        if line.startswith("#"):
+            continue
+        url = valid_public_url(line) or line
+        entry_title = title or _entry_title(url, len(entries))
+        if _is_junk_catalog_title(entry_title) and not title:
+            # Untitled segment-looking URLs are not catalog titles.
+            if Path(urlparse(str(url)).path).suffix.lower() in {".ts", ".m4s", ".aac"}:
+                title = None
+                continue
+        entries.append({
+            "title": entry_title,
+            "url": url,
+            "stream_url": url,
+        })
+        title = None
+    if source_url and entries and all(_is_junk_catalog_title(entry.get("title")) for entry in entries):
+        return _single_hls_catalog_entry(source_url, "HLS stream")
+    return [entry for entry in entries if not _is_junk_catalog_title(entry.get("title"))]
+
+
+def parse_catalog_payload(raw_text, source_url=""):
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("Catalog URL returned an empty body.")
+    if text.lstrip().startswith("#EXTM3U") or "#EXTINF:" in text[:4000] or _is_hls_media_playlist(text):
+        entries = parse_m3u_catalog(text, source_url=source_url)
+        if not entries:
+            raise ValueError("M3U/HLS playlist had no stream URLs.")
+        return entries
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # Plain URL list fallback.
+        lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+        if lines and all("://" in line for line in lines[:20]):
+            return lines
+        raise ValueError("URL must return JSON, an M3U playlist, or a plain list of stream URLs.")
+
+
 def manifest_records(payload):
     if isinstance(payload, list):
-        collections = [("", payload)]
+        collections = _collect_manifest_lists(payload) or [("", [_normalize_entry(item, i) for i, item in enumerate(payload)])]
+        collections = [(c, [e for e in entries if e]) for c, entries in collections]
     elif isinstance(payload, dict):
-        collections = [
-            (key, payload[key])
-            for key in ("movies", "series")
-            if isinstance(payload.get(key), list)
-        ]
+        collections = _collect_manifest_lists(payload)
         if not collections:
-            collection = next(
-                (
-                    (key, payload[key])
-                    for key in ("content", "items", "titles", "data")
-                    if isinstance(payload.get(key), list)
-                ),
-                None,
-            )
-            if collection is None:
-                raise ValueError("Manifest object must contain content, items, titles, data, movies, or series.")
-            collections = [collection]
+            raise ValueError("Nothing importable was found at that URL. Use JSON, M3U, or a list of links.")
     else:
-        raise ValueError("Manifest must be a JSON array or object.")
+        raise ValueError("Catalog must be JSON, M3U, or a list of links.")
 
-    record_count = sum(len(entries) for _, entries in collections)
-    if record_count > 5000:
-        raise ValueError("Manifest must contain at most 5,000 entries.")
-    return [(entry, collection) for collection, entries in collections for entry in entries]
+    unique = []
+    seen = set()
+    for collection, entries in collections:
+        marker = id(entries)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        unique.append((collection, entries))
+
+    record_count = sum(len(entries) for _, entries in unique)
+    if record_count > 150000:
+        raise ValueError("Catalog must contain at most 150,000 entries per source.")
+    if record_count == 0:
+        raise ValueError("Nothing importable was found at that URL.")
+    return [(entry, collection) for collection, entries in unique for entry in entries]
+
+
+def _auto_content_type(entry, collection=""):
+    raw = entry.get("content_type") or entry.get("media_type") or entry.get("type") or entry.get("category") or ""
+    inferred = infer_content_type(raw, str(entry.get("id") or ""), str(entry.get("collection") or collection))
+    if inferred in ("movie", "series"):
+        return inferred
+    if collection in ("movies",):
+        return "movie"
+    if collection in ("series",):
+        return "series"
+    # VOD catalogs should never fall through to Live TV.
+    label = str(raw or collection or "").lower()
+    if any(term in label for term in ("live", "channel", "tvg")):
+        return "live"
+    return "movie"
+
+
+def fetch_catalog_url(url, timeout=90, max_entries=150000):
+    """Fetch a catalog URL and follow common skip/page pagination for large libraries."""
+    headers = {
+        "User-Agent": "OvaraPlus/1.0",
+        "Accept": "application/json, application/vnd.apple.mpegurl, audio/mpegurl, text/plain, */*",
+    }
+
+    def load_once(target):
+        request = urllib.request.Request(target, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(80 * 1024 * 1024).decode("utf-8", errors="replace")
+        return parse_catalog_payload(raw)
+
+    base = url.strip()
+    first = load_once(base)
+    first_records = manifest_records(first)
+    collected = list(first_records)
+
+    # Stremio/Cinemeta style: .../skip=N.json or ?skip=N
+    page_size = len(first_records)
+    if page_size >= 50:
+        skip_match = re.search(r"([?&/]skip[=/])(\d+)", base, flags=re.I)
+        page_match = re.search(r"([?&/]page[=/])(\d+)", base, flags=re.I)
+        if skip_match or "/catalog/" in base or page_size in (100, 200, 250, 500):
+            step = page_size
+            offset = step if not skip_match else int(skip_match.group(2)) + step
+            for _ in range(0, max_entries, step):
+                if len(collected) >= max_entries:
+                    break
+                if skip_match:
+                    target = base[: skip_match.start(2)] + str(offset) + base[skip_match.end(2) :]
+                elif page_match:
+                    page_no = int(page_match.group(2)) + (offset // step)
+                    target = base[: page_match.start(2)] + str(page_no) + base[page_match.end(2) :]
+                elif base.endswith(".json"):
+                    # Insert /skip=N before .json when missing.
+                    if "/skip=" in base:
+                        break
+                    target = re.sub(r"\.json$", f"/skip={offset}.json", base)
+                else:
+                    joiner = "&" if "?" in base else "?"
+                    target = f"{base}{joiner}skip={offset}"
+                try:
+                    payload = load_once(target)
+                    records = manifest_records(payload)
+                except Exception:
+                    break
+                if not records:
+                    break
+                collected.extend(records)
+                if len(records) < step:
+                    break
+                offset += step
+
+    if len(collected) > max_entries:
+        collected = collected[:max_entries]
+    # Rebuild a flat list payload for import_manifest_payload.
+    return [entry for entry, _collection in collected]
 
 
 def valid_image_url(value):
@@ -674,20 +1049,50 @@ def iptv_org_catalog():
     return parse_iptv_org_playlist(playlist_text)
 
 
+def _servers_have_playable_url(servers_json):
+    try:
+        servers = json.loads(servers_json or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(servers, list) or not servers:
+        return False
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        if server_playback_url(server):
+            return True
+    return False
+
+
 def merge_playlist_catalog(db, normalized, duplicates=0):
-    existing = db.execute("SELECT id, title, country FROM content").fetchall()
+    existing = db.execute("SELECT id, title, country, servers_json FROM content").fetchall()
     existing_ids = {row["id"] for row in existing}
+    existing_by_id = {row["id"]: row for row in existing}
     existing_names = {
-        (str(row["country"] or "").casefold(), normalized_channel_title(row["title"]))
+        (str(row["country"] or "").casefold(), normalized_channel_title(row["title"])): row["id"]
         for row in existing
         if normalized_channel_title(row["title"])
     }
     imported = 0
+    repaired = 0
     for record in normalized:
-        content_id, title, _, _, _, _, country, _, _ = record
+        content_id, title, category, description, servers_json, content_type, country, poster_url, enabled = record
         name_key = (str(country or "").casefold(), normalized_channel_title(title))
-        if content_id in existing_ids or name_key in existing_names:
+        existing_id = content_id if content_id in existing_ids else existing_names.get(name_key)
+        if existing_id:
             duplicates += 1
+            existing_row = existing_by_id.get(existing_id)
+            if existing_row and not _servers_have_playable_url(existing_row["servers_json"]):
+                if _servers_have_playable_url(servers_json):
+                    db.execute(
+                        "UPDATE content SET servers_json = ?, category = ?, poster_url = COALESCE(NULLIF(poster_url, ''), ?) WHERE id = ?",
+                        (servers_json, category, poster_url, existing_id),
+                    )
+                    existing_by_id[existing_id] = {
+                        **dict(existing_row),
+                        "servers_json": servers_json,
+                    }
+                    repaired += 1
             continue
         cursor = db.execute(
             """INSERT INTO content
@@ -699,9 +1104,15 @@ def merge_playlist_catalog(db, normalized, duplicates=0):
         if cursor.rowcount == 1:
             imported += 1
             existing_ids.add(content_id)
-            existing_names.add(name_key)
+            existing_names[name_key] = content_id
+            existing_by_id[content_id] = {
+                "id": content_id,
+                "title": title,
+                "country": country,
+                "servers_json": servers_json,
+            }
     total = db.execute("SELECT COUNT(*) FROM content WHERE content_type = 'live'").fetchone()[0]
-    return imported, duplicates, total
+    return imported, duplicates, total, repaired
 
 
 def sync_state_get(db, key, default=""):
@@ -749,30 +1160,43 @@ def load_deploy_manifest_payload(source_kind, source_value):
     raise ValueError("Unknown deploy manifest source.")
 
 
-def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manifest import"):
-    records = manifest_records(payload)
+def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manifest import", force_content_type=None):
+    # payload may already be a flat list of normalized entries from fetch_catalog_url.
+    if isinstance(payload, list) and payload and all(isinstance(item, dict) and item.get("title") for item in payload[:5]):
+        records = [(item, item.get("collection") or "") for item in payload]
+        if len(payload) > 150000:
+            raise ValueError("Catalog must contain at most 150,000 entries per source.")
+    else:
+        records = manifest_records(payload)
     imported = 0
     updated = 0
     skipped = 0
-    for entry, collection in records:
+    movies = 0
+    series = 0
+    live = 0
+    forced = force_content_type if force_content_type in CONTENT_TYPES else None
+    insert_rows = []
+    update_rows = []
+    for index, (entry, collection) in enumerate(records):
+        if not isinstance(entry, dict):
+            entry = _normalize_entry(entry, index)
         if not isinstance(entry, dict):
             skipped += 1
             continue
-        title = str(entry.get("title") or entry.get("name") or "").strip()[:200]
-        content_type = infer_content_type(
-            entry.get("content_type") or entry.get("media_type") or entry.get("type") or entry.get("category"),
-            str(entry.get("id") or ""),
-            str(entry.get("collection") or collection),
-        )
-        if content_type == "live" and not any(
-            key in entry
-            for key in ("content_type", "type", "collection", "servers", "links", "stream_url", "embed_url", "url")
-        ):
+        title = _entry_title(entry, index)
+        if _is_junk_catalog_title(title):
             skipped += 1
             continue
-        if not title:
-            skipped += 1
-            continue
+        if forced:
+            content_type = forced
+        else:
+            content_type = _auto_content_type(entry, collection)
+        if content_type == "movie":
+            movies += 1
+        elif content_type == "series":
+            series += 1
+        else:
+            live += 1
         category = str(
             entry.get("category") or entry.get("genre") or {"movie": "Movies", "series": "Series", "live": "Live TV"}[content_type]
         ).strip()[:60]
@@ -780,56 +1204,92 @@ def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manif
         poster_value = entry.get("poster_url") or entry.get("poster") or entry.get("thumbnail") or entry.get("image") or ""
         if isinstance(poster_value, dict):
             poster_value = poster_value.get("url") or poster_value.get("src") or ""
-        poster_url = valid_public_url(poster_value)
-        description = str(entry.get("description") or "")[:1000]
-        raw_servers = entry.get("servers") or entry.get("links") or entry.get("streams")
-        if not isinstance(raw_servers, list):
-            raw_servers = []
-            for key in ("stream_url", "embed_url", "source_url", "url"):
-                value = entry.get(key)
-                if value:
-                    raw_servers.append(value)
-        servers = []
-        for index, raw_server in enumerate(raw_servers[:10], start=1):
-            if isinstance(raw_server, dict):
-                name = str(raw_server.get("name") or raw_server.get("label") or f"Server {index}")[:60]
-                url = valid_public_url(raw_server.get("url") or raw_server.get("source_url") or "")
-            else:
-                name = f"Server {index}"
-                url = valid_public_url(raw_server)
-            if url:
-                servers.append({"name": name, "url": url})
-        external_id = str(entry.get("id") or entry.get("slug") or "").strip()[:160]
+        poster_url = valid_public_url(poster_value) or valid_image_url(poster_value)
+        description = str(entry.get("description") or entry.get("plot") or "")[:1000]
+        servers = _extract_entry_servers(entry)
+        external_id = str(
+            entry.get("id")
+            or entry.get("imdb_id")
+            or entry.get("imdbId")
+            or entry.get("slug")
+            or entry.get("url")
+            or entry.get("stream_url")
+            or ""
+        ).strip()[:160]
         content_id = "media-" + hashlib.sha256(
             (content_type + ":" + (external_id or title.lower())).encode("utf-8")
         ).hexdigest()[:24]
         existing = db.execute("SELECT id FROM content WHERE id = ?", (content_id,)).fetchone()
+        row = (
+            title,
+            category,
+            description,
+            json.dumps(servers),
+            content_type,
+            country,
+            poster_url,
+            content_id,
+        )
         if existing:
-            db.execute(
-                """UPDATE content SET title=?, category=?, description=?, servers_json=?,
-                   content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
-                (title, category, description, json.dumps(servers), content_type, country, poster_url, content_id),
-            )
+            update_rows.append(row)
             updated += 1
         else:
-            db.execute(
+            insert_rows.append(
+                (content_id, title, category, description, json.dumps(servers), content_type, country, poster_url)
+            )
+            imported += 1
+        if len(insert_rows) >= 500:
+            db.executemany(
                 """INSERT INTO content
                    (id, title, category, description, servers_json, content_type, country, poster_url, enabled)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                (content_id, title, category, description, json.dumps(servers), content_type, country, poster_url),
+                insert_rows,
             )
-            imported += 1
+            insert_rows.clear()
+        if len(update_rows) >= 500:
+            db.executemany(
+                """UPDATE content SET title=?, category=?, description=?, servers_json=?,
+                   content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
+                update_rows,
+            )
+            update_rows.clear()
+    if insert_rows:
+        db.executemany(
+            """INSERT INTO content
+               (id, title, category, description, servers_json, content_type, country, poster_url, enabled)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+            insert_rows,
+        )
+    if update_rows:
+        db.executemany(
+            """UPDATE content SET title=?, category=?, description=?, servers_json=?,
+               content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
+            update_rows,
+        )
     if admin_user_id:
         db.execute(
             "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-            (admin_user_id, "manifest-import", audit_action, f"Imported {imported}; updated {updated}; skipped {skipped}", now_iso()),
+            (
+                admin_user_id,
+                "manifest-import",
+                audit_action,
+                f"Imported {imported}; updated {updated}; skipped {skipped}; movies {movies}; series {series}; live {live}",
+                now_iso(),
+            ),
         )
-    return {"imported": imported, "updated": updated, "skipped": skipped}
+    return {
+        "imported": imported,
+        "updated": updated,
+        "skipped": skipped,
+        "movies": movies,
+        "series": series,
+        "live": live,
+    }
 
 
 def sync_iptv_org_into_db(db, admin_user_id=None):
     normalized, playlist_duplicates = iptv_org_catalog()
-    imported, playlist_duplicates, total = merge_playlist_catalog(db, normalized, playlist_duplicates)
+    imported, playlist_duplicates, total, repaired = merge_playlist_catalog(db, normalized, playlist_duplicates)
     if admin_user_id and normalized:
         db.execute(
             "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -837,11 +1297,11 @@ def sync_iptv_org_into_db(db, admin_user_id=None):
                 admin_user_id,
                 normalized[0][0],
                 "IPTV-org playlist sync",
-                f"Imported {imported} channels; skipped {playlist_duplicates} duplicates",
+                f"Imported {imported} channels; repaired {repaired} empty streams; skipped {playlist_duplicates} duplicates",
                 now_iso(),
             ),
         )
-    return {"imported": imported, "duplicates": playlist_duplicates, "total": total}
+    return {"imported": imported, "duplicates": playlist_duplicates, "repaired": repaired, "total": total}
 
 
 def run_deploy_catalog_sync():
@@ -1068,6 +1528,61 @@ def register_dash_server(name, url, headers):
         "dashUrl": url,
         "transcodeUrl": "/api/media/" + token + "/transcode",
     }
+
+
+def server_playback_url(server):
+    if not isinstance(server, dict):
+        return ""
+    for key in ("source_url", "stream_url", "url", "link"):
+        value = server.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def server_playback_headers(server):
+    raw_headers = server.get("headers") if isinstance(server, dict) else None
+    headers = {
+        str(key)[:80]: str(value).replace("\r", "").replace("\n", "")[:2048]
+        for key, value in raw_headers.items()
+        if isinstance(key, str) and isinstance(value, (str, int, float))
+    } if isinstance(raw_headers, dict) else {}
+    headers.setdefault("Accept", "*/*")
+    headers.setdefault("User-Agent", "Mozilla/5.0")
+    return headers
+
+
+def is_direct_media_url(url):
+    return bool(url) and (is_dash_url(url) or is_hls_url(url) or is_progressive_video_url(url))
+
+
+def register_playback_server(name, url, headers):
+    if is_dash_url(url):
+        return register_dash_server(name, url, headers)
+    if is_progressive_video_url(url):
+        return register_direct_server(name, url, headers)
+    return register_hls_server(name, url, headers)
+
+
+def resolve_saved_playback_servers(saved_servers):
+    servers = []
+    for index, server in enumerate(saved_servers or []):
+        if not isinstance(server, dict):
+            continue
+        source_url = server_playback_url(server)
+        if not source_url or not is_direct_media_url(source_url):
+            continue
+        parsed_url = urlparse(source_url)
+        if (
+            parsed_url.scheme not in ("http", "https")
+            or not parsed_url.hostname
+            or parsed_url.username
+            or parsed_url.password
+        ):
+            continue
+        name = str(server.get("name") or f"Stream {index + 1}")[:60]
+        servers.append(register_playback_server(name, source_url, server_playback_headers(server)))
+    return servers
 
 
 def media_segment_path(token, target):
@@ -1544,67 +2059,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     if not subscription or subscription["status"] != "active" or subscription["expires_at"] <= now_iso():
                         return self.send_json(403, {"error": "An active plan is required to play this channel."})
             if not row:
-                return self.send_json(404, {"error": "Channel not found."})
+                return self.send_json(404, {"error": "Title not found."})
             try:
                 saved_servers = json.loads(row["servers_json"] or "[]")
-                playlist_server = next(
-                    (server for server in saved_servers if isinstance(server, dict) and server.get("source_url")),
-                    None,
-                )
-                if playlist_server:
-                    source_url = str(playlist_server["source_url"])
-                    parsed_url = urlparse(source_url)
-                    if (
-                        parsed_url.scheme not in ("http", "https")
-                        or not parsed_url.hostname
-                        or parsed_url.username
-                        or parsed_url.password
-                    ):
-                        return self.send_json(502, {"error": "The playlist stream URL is invalid."})
-                    raw_headers = playlist_server.get("headers")
-                    headers = {
-                        str(key)[:80]: str(value).replace("\r", "").replace("\n", "")[:2048]
-                        for key, value in raw_headers.items()
-                        if isinstance(key, str) and isinstance(value, (str, int, float))
-                    } if isinstance(raw_headers, dict) else {}
-                    headers.setdefault("Accept", "*/*")
-                    headers.setdefault("User-Agent", "Mozilla/5.0")
-                    if is_dash_url(source_url):
-                        servers = [register_dash_server("IPTV-org", source_url, headers)]
-                    elif is_progressive_video_url(source_url):
-                        servers = [register_direct_server("IPTV-org", source_url, headers)]
-                    else:
-                        servers = [register_hls_server("IPTV-org", source_url, headers)]
-                    for server in saved_servers:
-                        if not isinstance(server, dict) or server is playlist_server or not server.get("source_url"):
-                            continue
-                        alternate_url = str(server["source_url"])
-                        alternate_parsed = urlparse(alternate_url)
-                        if (
-                            alternate_parsed.scheme not in ("http", "https")
-                            or not alternate_parsed.hostname
-                            or alternate_parsed.username
-                            or alternate_parsed.password
-                        ):
-                            continue
-                        alternate_headers = server.get("headers")
-                        alternate_headers = {
-                            str(key)[:80]: str(value).replace("\r", "").replace("\n", "")[:2048]
-                            for key, value in alternate_headers.items()
-                            if isinstance(key, str) and isinstance(value, (str, int, float))
-                        } if isinstance(alternate_headers, dict) else {}
-                        alternate_headers.setdefault("Accept", "*/*")
-                        alternate_headers.setdefault("User-Agent", "Mozilla/5.0")
-                        name = str(server.get("name") or "IPTV-org alternate")[:60]
-                        if is_dash_url(alternate_url):
-                            servers.append(register_dash_server(name, alternate_url, alternate_headers))
-                        elif is_progressive_video_url(alternate_url):
-                            servers.append(register_direct_server(name, alternate_url, alternate_headers))
-                        else:
-                            servers.append(register_hls_server(name, alternate_url, alternate_headers))
+                servers = resolve_saved_playback_servers(saved_servers)
+                if servers:
                     return self.send_json(200, {"servers": servers})
             except (TypeError, json.JSONDecodeError):
-                return self.send_json(502, {"error": "The saved channel stream data is invalid."})
+                return self.send_json(502, {"error": "The saved stream data is invalid."})
             try:
                 servers = resolve_drama_channel(content_id)
                 return self.send_json(200, {"servers": servers})
@@ -1768,24 +2230,71 @@ class OvaraHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             manifest_url = str(data.get("url") or "").strip()
+            manifest_urls = data.get("urls") if isinstance(data.get("urls"), list) else []
+            url_list = []
+            for candidate in [manifest_url, *manifest_urls]:
+                for part in str(candidate or "").replace(",", "\n").splitlines():
+                    part = part.strip()
+                    if part:
+                        url_list.append(part)
+            # Preserve order, drop duplicates.
+            seen_urls = set()
+            unique_urls = []
+            for part in url_list:
+                if part in seen_urls:
+                    continue
+                seen_urls.add(part)
+                unique_urls.append(part)
+
             entries = data.get("entries")
+            catalog_choice = str(data.get("catalog") or data.get("content_type") or "auto").strip().lower()
+            force_content_type = catalog_choice if catalog_choice in CONTENT_TYPES else None
             try:
-                if manifest_url:
-                    url = valid_public_url(manifest_url)
-                    if not url:
-                        raise ValueError("Manifest URL must be public HTTP or HTTPS.")
-                    request = urllib.request.Request(url, headers={"User-Agent": "OvaraPlus/1.0", "Accept": "application/json"})
-                    with urllib.request.urlopen(request, timeout=12) as response:
-                        payload = json.loads(response.read(10 * 1024 * 1024).decode("utf-8"))
-                else:
-                    payload = entries
+                totals = {"imported": 0, "updated": 0, "skipped": 0, "sources": []}
                 with connect_db() as db:
-                    result = import_manifest_payload(db, payload, user["id"])
+                    if unique_urls:
+                        for raw_url in unique_urls:
+                            url = valid_public_url(raw_url)
+                            if not url:
+                                totals["skipped"] += 1
+                                totals["sources"].append({"url": raw_url, "error": "invalid URL"})
+                                continue
+                            try:
+                                payload = fetch_catalog_url(url)
+                                result = import_manifest_payload(
+                                    db,
+                                    payload,
+                                    user["id"],
+                                    force_content_type=force_content_type,
+                                )
+                                totals["imported"] += result["imported"]
+                                totals["updated"] += result["updated"]
+                                totals["skipped"] += result["skipped"]
+                                totals["movies"] = totals.get("movies", 0) + result.get("movies", 0)
+                                totals["series"] = totals.get("series", 0) + result.get("series", 0)
+                                totals["live"] = totals.get("live", 0) + result.get("live", 0)
+                                totals["sources"].append({"url": url, "count": result["imported"] + result["updated"], **result})
+                            except Exception as source_error:
+                                totals["sources"].append({"url": url or raw_url, "error": str(source_error)})
+                        if not any(source.get("imported") or source.get("updated") for source in totals["sources"]):
+                            errors = [s.get("error") for s in totals["sources"] if s.get("error")]
+                            raise ValueError(errors[0] if errors else "No catalogs could be imported from those URLs.")
+                    elif entries is not None:
+                        result = import_manifest_payload(
+                            db,
+                            entries,
+                            user["id"],
+                            force_content_type=force_content_type,
+                        )
+                        totals.update(result)
+                        totals["sources"] = [{"url": "pasted-json", **result}]
+                    else:
+                        raise ValueError("Provide one or more catalog URLs, or paste/upload JSON.")
             except (ValueError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as error:
                 return self.send_json(400, {"error": str(error) or "Manifest import failed."})
             except Exception as error:
                 return self.send_json(502, {"error": "Manifest import failed: " + str(error)})
-            return self.send_json(200, {"ok": True, **result})
+            return self.send_json(200, {"ok": True, "catalog": force_content_type or "auto", **totals})
         if path == "/api/admin/catalog/sync":
             user = self.require_user("admin")
             if not user:
@@ -1888,7 +2397,10 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     continue
                 parsed = urlparse(url)
                 if not name or not url or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-                    raise ValueError("Each server needs a name and a valid HTTPS embed link.")
+                    raise ValueError("Each server needs a name and a valid HTTPS stream or embed link.")
+                if is_direct_media_url(url):
+                    clean_servers.append({"name": name, "source_url": url[:2048]})
+                    continue
                 if parsed.hostname.lower() not in ALLOWED_EMBED_HOSTS:
                     raise ValueError("That embed host is not allowlisted. Set OVARA_EMBED_HOSTS before adding it.")
                 clean_servers.append({"name": name, "url": url[:2048]})
@@ -2003,14 +2515,31 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 command.extend(["-headers", headers])
             command.extend(["-rw_timeout", "15000000", "-i", source["url"]])
         elif source.get("type") == "hls":
-            proxied_source = f"http://127.0.0.1:{self.server.server_port}/api/media/{token}/playlist"
+            # Prefer the upstream HLS URL with headers. Fall back to the local
+            # playlist proxy when that is unavailable. Do not pass ffmpeg options
+            # that are missing on older builds (e.g. extension_picky on Ubuntu 24.04).
+            upstream = str(source.get("url") or "").strip()
+            headers = "".join(f"{key}: {value}\r\n" for key, value in source.get("headers", {}).items())
             command.extend([
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
-                "-rw_timeout", "12000000", "-live_start_index", "-1", "-fflags", "+nobuffer",
-                "-analyzeduration", "1000000", "-probesize", "1000000",
-                "-f", "hls", "-allowed_extensions", "ALL", "-extension_picky", "0",
-                "-i", proxied_source,
+                "-rw_timeout", "15000000", "-live_start_index", "-1", "-fflags", "+nobuffer+genpts",
+                "-analyzeduration", "5000000", "-probesize", "5000000",
             ])
+            if upstream.startswith("https://"):
+                command.extend(["-tls_verify", "0"])
+            if upstream and headers:
+                command.extend(["-headers", headers])
+            if upstream:
+                command.extend([
+                    "-f", "hls", "-allowed_extensions", "ALL",
+                    "-i", upstream,
+                ])
+            else:
+                proxied_source = f"http://127.0.0.1:{self.server.server_port}/api/media/{token}/playlist"
+                command.extend([
+                    "-f", "hls", "-allowed_extensions", "ALL",
+                    "-i", proxied_source,
+                ])
         else:
             headers = "".join(f"{key}: {value}\r\n" for key, value in source.get("headers", {}).items())
             if source["url"].startswith("https://"):
@@ -2113,8 +2642,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        if target.suffix in (".js", ".css"):
-            self.send_header("Cache-Control", "public, max-age=3600")
+        if target.suffix in (".js", ".css", ".html"):
+            self.send_header("Cache-Control", "no-store, max-age=0")
         else:
             self.send_header("Cache-Control", "no-cache")
         self.end_headers()

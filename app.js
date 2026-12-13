@@ -13,6 +13,7 @@ const state = {
 
 const CATALOG_PAGE_SIZE = 30;
 let activePlaybackCleanup = null;
+let vodSeekCleanup = null;
 let favorites = new Set();
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -34,6 +35,58 @@ function normalizePlaybackServers(servers) {
     });
     return copy;
   });
+}
+
+function mediaPathExtension(url) {
+  try {
+    const path = new URL(url, window.location.origin).pathname.toLowerCase();
+    const match = path.match(/\.([a-z0-9]{2,5})$/);
+    return match ? match[1] : "";
+  } catch {
+    return "";
+  }
+}
+
+function isDirectMediaUrl(url) {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  const ext = mediaPathExtension(url);
+  if (["mp4", "m4v", "mov", "webm", "mkv", "ogv", "ts"].includes(ext)) return true;
+  if (["m3u8", "m3u", "mpd"].includes(ext)) return true;
+  const lower = url.toLowerCase();
+  return lower.includes("/playlist") || lower.includes("/manifest") || lower.endsWith("/manifest");
+}
+
+function serverNeedsResolution(server) {
+  if (!server || typeof server !== "object") return false;
+  if (server.proxyUrl || server.directUrl || server.dashUrl) return false;
+  if (server.source_url) return true;
+  if (isDirectMediaUrl(server.url) || isDirectMediaUrl(server.stream_url)) return true;
+  // Placeholder/empty server rows still need /api/.../play resolution.
+  return !server.url && !server.stream_url;
+}
+
+function formatPlayerClock(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function syncPlayerChrome(item) {
+  const isLive = item?.content_type === "live";
+  const modal = $("#player-modal");
+  modal?.querySelector(".player-modal")?.classList.toggle("vod-player", !isLive);
+  const badge = $("#player-mode-badge");
+  if (badge) {
+    badge.innerHTML = isLive ? "<i></i> LIVE" : item?.content_type === "series" ? "SERIES" : "MOVIE";
+    badge.classList.toggle("live-badge", isLive);
+    badge.classList.toggle("vod-badge", !isLive);
+  }
+  $("#player-go-live")?.classList.toggle("hidden", !isLive);
+  $("#player-seek-row")?.classList.toggle("hidden", isLive);
 }
 
 try {
@@ -247,9 +300,10 @@ async function openContent(id) {
     navigate("plan");
     return;
   }
-  const needsResolution = !item.servers.length || item.servers.some((server) => server.source_url);
+  const isLive = item.content_type === "live";
+  const needsResolution = isLive || !item.servers.length || item.servers.some(serverNeedsResolution);
   if (needsResolution) {
-    if (item.content_type !== "live") {
+    if (!isLive && !item.servers.length) {
       showToast("No authorized stream is attached to this title yet.");
       return;
     }
@@ -266,6 +320,7 @@ async function openContent(id) {
     }
   }
   state.activeContent = item;
+  syncPlayerChrome(item);
   $("#player-title").textContent = displayTitle(item.title);
   $("#player-category").textContent = `${item.content_type === "live" ? "LIVE TV" : item.content_type.toUpperCase()}${item.country ? ` · ${item.country.toUpperCase()}` : ""}`;
   const select = $("#player-server-select");
@@ -328,6 +383,8 @@ function showAudioFallbackChoice(item, index, screen, server) {
 function stopActivePlayback() {
   if (activePlaybackCleanup) activePlaybackCleanup();
   activePlaybackCleanup = null;
+  if (vodSeekCleanup) vodSeekCleanup();
+  vodSeekCleanup = null;
   const video = $("#player-video");
   if (video) {
     video.pause();
@@ -393,7 +450,49 @@ function playVideo(video) {
   });
 }
 
+function bindVodSeek(video) {
+  const seek = $("#player-seek");
+  const timeLabel = $("#player-time");
+  if (!seek || !timeLabel) return () => {};
+  let scrubbing = false;
+  const paint = () => {
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    if (!scrubbing && duration > 0) seek.value = String(Math.round((current / duration) * 1000));
+    timeLabel.textContent = `${formatPlayerClock(current)} / ${formatPlayerClock(duration)}`;
+  };
+  const onSeekInput = () => {
+    scrubbing = true;
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    if (duration > 0) {
+      const next = (Number(seek.value) / 1000) * duration;
+      timeLabel.textContent = `${formatPlayerClock(next)} / ${formatPlayerClock(duration)}`;
+    }
+  };
+  const onSeekChange = () => {
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    if (duration > 0) video.currentTime = (Number(seek.value) / 1000) * duration;
+    scrubbing = false;
+    paint();
+  };
+  seek.value = "0";
+  paint();
+  seek.addEventListener("input", onSeekInput);
+  seek.addEventListener("change", onSeekChange);
+  video.addEventListener("timeupdate", paint);
+  video.addEventListener("loadedmetadata", paint);
+  video.addEventListener("durationchange", paint);
+  return () => {
+    seek.removeEventListener("input", onSeekInput);
+    seek.removeEventListener("change", onSeekChange);
+    video.removeEventListener("timeupdate", paint);
+    video.removeEventListener("loadedmetadata", paint);
+    video.removeEventListener("durationchange", paint);
+  };
+}
+
 function createPlayerVideo(screen, item, server, format) {
+  const isLive = item.content_type === "live";
   const video = document.createElement("video");
   video.id = "player-video";
   video.autoplay = true;
@@ -402,17 +501,18 @@ function createPlayerVideo(screen, item, server, format) {
   video.muted = true;
   video.dataset.audioUnavailable = String(videoOnly);
   video.preload = "auto";
-  video.setAttribute("aria-label", `${item.title} live stream`);
+  video.setAttribute("aria-label", `${item.title} ${isLive ? "live stream" : "playback"}`);
   screen.insertBefore(video, $(".live-player-top", screen));
   $("#player-live-title").textContent = displayTitle(item.title);
   $("#player-loading").classList.remove("hidden");
-  $("#player-loading").textContent = "Connecting to live stream…";
+  $("#player-loading").textContent = isLive ? "Connecting to live stream…" : "Loading video…";
   setPlayerFormat(format);
+  syncPlayerChrome(item);
 
   const playButton = $("#player-play");
   const muteButton = $("#player-mute");
   playButton.textContent = "Ⅱ";
-  playButton.setAttribute("aria-label", "Pause stream");
+  playButton.setAttribute("aria-label", isLive ? "Pause stream" : "Pause");
   syncPlayerAudioControl(video);
   const soundButton = $("#player-sound-start");
   soundButton.onclick = () => {
@@ -433,24 +533,26 @@ function createPlayerVideo(screen, item, server, format) {
   };
   video.addEventListener("play", () => {
     playButton.textContent = "Ⅱ";
-    playButton.setAttribute("aria-label", "Pause stream");
+    playButton.setAttribute("aria-label", isLive ? "Pause stream" : "Pause");
   });
   video.addEventListener("pause", () => {
     playButton.textContent = "▶";
-    playButton.setAttribute("aria-label", "Resume stream");
+    playButton.setAttribute("aria-label", isLive ? "Resume stream" : "Play");
   });
   $("#player-go-live").onclick = () => seekToLiveEdge(video);
   $("#player-fullscreen").onclick = () => {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else screen.requestFullscreen?.().catch(() => {});
   };
+  if (vodSeekCleanup) vodSeekCleanup();
+  vodSeekCleanup = isLive ? null : bindVodSeek(video);
   video.addEventListener("playing", () => $("#player-loading").classList.add("hidden"));
   video.addEventListener("canplay", () => {
     if (video.paused) playVideo(video);
   }, { once: true });
   video.addEventListener("waiting", () => {
     if (video.videoWidth && video.videoHeight) {
-      $("#player-loading").textContent = "Reconnecting to live signal…";
+      $("#player-loading").textContent = isLive ? "Reconnecting to live signal…" : "Buffering…";
       $("#player-loading").classList.remove("hidden");
     }
   });
@@ -608,7 +710,22 @@ function renderPlayer(item, index) {
     }
   }
   if (!server) return;
+  syncPlayerChrome(item);
   const format = server.dashUrl ? "DASH" : server.proxyUrl ? "HLS" : server.directUrl ? "AUTO" : "EMBED";
+  if (!server.directUrl && !server.dashUrl && !server.proxyUrl) {
+    $("#player-loading").classList.add("hidden");
+    $("#player-loading").replaceChildren();
+    const frame = document.createElement("iframe");
+    frame.src = server.url;
+    frame.title = `${item.title} - ${server.name}`;
+    frame.allow = "autoplay; fullscreen; picture-in-picture";
+    frame.allowFullscreen = true;
+    frame.referrerPolicy = "no-referrer";
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-presentation");
+    screen.append(frame);
+    setPlayerFormat("EMBED");
+    return;
+  }
   let video = createPlayerVideo(screen, item, server, format);
   if (server.directUrl) {
     const directTimer = setTimeout(() => {
@@ -655,16 +772,25 @@ function renderPlayer(item, index) {
     };
     const startHls = () => {
       if (window.Hls && window.Hls.isSupported()) {
+        const isLive = item.content_type === "live";
         const hls = new window.Hls({
           enableWorker: true,
-          lowLatencyMode: true,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 8,
-          maxLiveSyncPlaybackRate: 1.08,
-          maxBufferLength: 18,
-          backBufferLength: 8,
+          lowLatencyMode: isLive,
+          liveSyncDurationCount: isLive ? 3 : undefined,
+          liveMaxLatencyDurationCount: isLive ? 8 : undefined,
+          maxLiveSyncPlaybackRate: isLive ? 1.08 : 1,
+          maxBufferLength: isLive ? 18 : 60,
+          backBufferLength: isLive ? 8 : 30,
           capLevelToPlayerSize: true,
         });
+        const stallTimer = setTimeout(() => {
+          // Only fall back once HLS has clearly failed to start — slow live
+          // manifests can take longer than a short timeout on LAN/remote streams.
+          if (!video.videoWidth || !video.videoHeight) {
+            if (video.readyState >= 2 || (video.buffered && video.buffered.length)) return;
+            tryTranscode();
+          }
+        }, 25000);
         activePlaybackCleanup = () => {
           clearTimeout(stallTimer);
           hls.destroy();
@@ -676,13 +802,6 @@ function renderPlayer(item, index) {
         hls.loadSource(server.proxyUrl);
         hls.attachMedia(video);
         hls.on(window.Hls.Events.MANIFEST_PARSED, () => playVideo(video));
-        const stallTimer = setTimeout(() => {
-          if (!video.videoWidth || !video.videoHeight) tryTranscode();
-        }, 12000);
-        activePlaybackCleanup = () => {
-          clearTimeout(stallTimer);
-          hls.destroy();
-        };
         video.addEventListener("playing", () => {
           clearTimeout(stallTimer);
           item.videoCodecUnsupported = false;
@@ -724,14 +843,8 @@ function renderPlayer(item, index) {
   }
   stopActivePlayback();
   video.remove();
-  const frame = document.createElement("iframe");
-  frame.src = server.url;
-  frame.title = `${item.title} - ${server.name}`;
-  frame.allow = "autoplay; fullscreen; picture-in-picture";
-  frame.allowFullscreen = true;
-  frame.referrerPolicy = "no-referrer";
-  frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-presentation");
-  screen.append(frame);
+  $("#player-loading").classList.add("hidden");
+  showPlaybackUnavailable(item, screen);
 }
 
 function navigate(view) {
@@ -853,32 +966,35 @@ async function importManifest(event) {
   event.preventDefault();
   const message = $("#import-message");
   message.textContent = "";
-  const file = $("#manifest-file").files[0];
-  const url = $("#manifest-url").value.trim();
-  const jsonText = $("#manifest-json").value.trim();
-  let body;
-  if (file) {
+  const file = $("#manifest-file")?.files?.[0];
+  const url = ($("#manifest-url")?.value || "").trim();
+  const jsonText = ($("#manifest-json")?.value || "").trim();
+  const catalog = ($("#import-catalog")?.value || "auto").trim();
+  let body = { catalog };
+  if (url) {
+    const urls = url.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
+    body.url = urls[0];
+    if (urls.length > 1) body.urls = urls.slice(1);
+  } else if (file) {
     try {
       if (file.size > 10 * 1024 * 1024) {
         message.textContent = "Choose a JSON file no larger than 10 MB.";
         return;
       }
-      body = { entries: JSON.parse(await file.text()) };
+      body.entries = JSON.parse(await file.text());
     } catch {
       message.textContent = "The selected file must contain valid JSON.";
       return;
     }
-  } else if (url) {
-    body = { url };
   } else if (jsonText) {
     try {
-      body = { entries: JSON.parse(jsonText) };
+      body.entries = JSON.parse(jsonText);
     } catch {
       message.textContent = "Paste valid JSON.";
       return;
     }
   } else {
-    message.textContent = "Choose a JSON file, provide a manifest URL, or paste JSON.";
+    message.textContent = "Enter a catalog URL (JSON file/paste are optional).";
     return;
   }
   const submit = $("#import-form button[type=submit]");
@@ -893,7 +1009,8 @@ async function importManifest(event) {
     await loadAudit();
     closeModal($("#import-modal"));
     $("#import-form").reset();
-    showToast(`Imported ${result.imported}; updated ${result.updated}; skipped ${result.skipped}.`);
+    const sorted = `movies ${result.movies || 0}, series ${result.series || 0}`;
+    showToast(`Imported ${result.imported}; updated ${result.updated}; skipped ${result.skipped} (${sorted}).`);
   } catch (error) {
     message.textContent = error.message;
   } finally {

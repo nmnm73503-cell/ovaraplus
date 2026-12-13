@@ -108,9 +108,13 @@
       <button class="modal-close" data-close aria-label="Close">×</button>
       <div class="player-screen" id="player-screen">
         <video id="player-video" autoplay playsinline></video>
-        <div class="live-player-top"><span class="live-badge"><i></i> LIVE</span><span class="live-format" id="player-format">AUTO</span></div>
-        <div class="player-loading hidden" id="player-loading" role="status">Connecting to live stream…</div>
+        <div class="live-player-top"><span class="live-badge" id="player-mode-badge"><i></i> LIVE</span><span class="live-format" id="player-format">AUTO</span></div>
+        <div class="player-loading hidden" id="player-loading" role="status">Loading video…</div>
         <div class="live-player-controls">
+          <div class="player-seek-row hidden" id="player-seek-row">
+            <input type="range" id="player-seek" class="player-seek" min="0" max="1000" value="0" step="1" aria-label="Seek">
+            <span class="player-time" id="player-time">0:00 / 0:00</span>
+          </div>
           <div class="live-control-group">
             <button type="button" class="live-control" id="player-play" aria-label="Pause stream" title="Pause or resume">Ⅱ</button>
             <button type="button" class="live-control" id="player-mute" aria-label="Mute" title="Mute or unmute">🔊</button>
@@ -131,18 +135,29 @@
     <section class="modal link-modal" role="dialog" aria-modal="true" aria-labelledby="import-title">
       <button class="modal-close" data-close aria-label="Close">×</button>
       <div class="eyebrow muted-eyebrow">CATALOG IMPORT</div>
-      <h2 id="import-title">Import movies and series</h2>
-      <p class="link-guidance">Choose a local JSON manifest, enter a public manifest URL, or paste JSON. Movies and series can be listed together in separate arrays.</p>
+      <h2 id="import-title">Import from URL</h2>
+      <p class="link-guidance">Paste one or more catalog URLs (one per line). Large libraries are paginated automatically (100k+ supported). Movies and series are auto-sorted unless you force one catalog.</p>
       <form id="import-form">
-        <label>Choose a JSON file
-          <input name="manifest-file" id="manifest-file" type="file" accept=".json,application/json">
+        <label class="editor-label">Catalog URL(s)
+          <textarea name="manifest-url" id="manifest-url" rows="5" maxlength="20000" placeholder="https://host.example/catalog/movie/top.json&#10;https://host.example/catalog/series/top.json" autocomplete="off"></textarea>
         </label>
-        <label>Manifest URL
-          <input name="manifest-url" id="manifest-url" type="url" maxlength="2048" placeholder="https://host.example/catalog.json">
+        <label>Appear in
+          <select name="import-catalog" id="import-catalog">
+            <option value="auto" selected>Auto-sort movies &amp; series</option>
+            <option value="movie">Force all into Movies</option>
+            <option value="series">Force all into Series</option>
+            <option value="live">Force all into Live TV</option>
+          </select>
         </label>
-        <label class="editor-label">Or paste JSON
-          <textarea name="manifest-json" id="manifest-json" rows="8" placeholder='[{&#10;  "id": "title-1",&#10;  "title": "Example",&#10;  "type": "movie",&#10;  "category": "Family",&#10;  "poster_url": "https://host.example/poster.jpg",&#10;  "stream_url": "https://host.example/title.mp4"&#10;}]'></textarea>
-        </label>
+        <details class="import-optional">
+          <summary>Optional: file or pasted JSON</summary>
+          <label>JSON file
+            <input name="manifest-file" id="manifest-file" type="file" accept=".json,application/json">
+          </label>
+          <label class="editor-label">Paste JSON
+            <textarea name="manifest-json" id="manifest-json" rows="6" placeholder='[{"title":"Example","type":"movie","stream_url":"https://…"}]'></textarea>
+          </label>
+        </details>
         <div class="link-form-actions"><button class="button button-quiet" type="button" data-close>Cancel</button><button class="button button-primary" type="submit">Import <b>→</b></button></div>
         <p class="form-message" id="import-message" aria-live="polite"></p>
       </form>
@@ -172,7 +187,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js" defer></script>
-  <script src="config.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="config.js?v=20261213c" defer></script>
+  <script src="app.js?v=20261213c" defer></script>
 </body>
 </html>
