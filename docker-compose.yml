@@ -1,16 +1,29 @@
 services:
   ovaraplus:
     build: .
+    env_file:
+      - .env
     ports:
-      - "${OVARA_PORT:-8768}:${OVARA_PORT:-8768}"
+      - "127.0.0.1:${OVARA_PORT:-8768}:${OVARA_PORT:-8768}"
     environment:
       OVARA_PORT: "${OVARA_PORT:-8768}"
       PORT: "${OVARA_PORT:-8768}"
-      OVARA_ADMIN_PASSWORD: "${OVARA_ADMIN_PASSWORD:-changeme}"
+      OVARA_ADMIN_PASSWORD: "${OVARA_ADMIN_PASSWORD:?Set OVARA_ADMIN_PASSWORD in .env}"
       OVARA_DATA_DIR: /data
+      OVARA_DEMO_MODE: "0"
+      DRAMA_MODE: "0"
+      OVARA_MOVIEBOX_API: ""
+      OVARA_123MOVIE_API: ""
+      OVARA_MOVIEBOX_APIS: ""
+      OVARA_MOVIEBOX_SYNC_ON_START: "0"
+      OVARA_AUTO_SYNC_ON_DEPLOY: "0"
+      OVARA_RADIO_BROWSER_SYNC_ON_START: "0"
+      OVARA_RADIO_BROWSER_SYNC_ON_DEPLOY: "0"
+      OVARA_VOD_BULK_SYNC_ON_DEPLOY: "0"
+      OVARA_VOD_BULK_SYNC_ON_START: "0"
     volumes:
       - ovara-data:/data
-    restart unless-stopped
+    restart: unless-stopped
 
 volumes:
   ovara-data:

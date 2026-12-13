@@ -6,7 +6,11 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY app.py app.js index.html styles.css config.js ./
+COPY app.py \
+    providors.py recommendations.py radio_browser.py \
+    catalog_sources.py catalog_metadata.py country_data.py m3u_radio.py \
+    vod_bulk.py omdb_browse.py pricing.py i18n.py famous_search.py \
+    app.js index.html styles.css config.js ./
 COPY catalog ./catalog
 
 ENV OVARA_HOST=0.0.0.0

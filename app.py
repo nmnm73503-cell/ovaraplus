@@ -14,32 +14,75 @@ import select
 import tempfile
 import sys
 import time
+from contextlib import closing
 import urllib.error
 import urllib.request
 import ssl
 import ipaddress
-from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, urljoin, quote
 import urllib.parse
+import catalog_sources
+import catalog_metadata
+import country_data
+import m3u_radio
+import providors as providers
+import vod_bulk
+import recommendations as movie_recommendations
+import omdb_browse
+import pricing
+import i18n as ui_i18n
+import famous_search
+import radio_browser
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+def _agent_debug_log(*_args, **_kwargs):
+    return
+
+
 DATA_DIR = Path(os.environ.get("OVARA_DATA_DIR", str(ROOT)))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE = DATA_DIR / "ovara.sqlite3"
 SESSIONS = {}
+VOD_METADATA_SYNC_LOCK = threading.Lock()
 MEDIA_SOURCES = {}
 ARTWORK_CACHE = DATA_DIR / ".cache" / "artwork"
 ARTWORK_CACHE.mkdir(parents=True, exist_ok=True)
+
+
+def _load_dotenv():
+    for env_path in (ROOT / "NP.env", ROOT / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip("'").strip('"')
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+_load_dotenv()
 SESSION_SECONDS = 8 * 60 * 60
 REMEMBER_SESSION_SECONDS = 30 * 24 * 60 * 60
-PLANS = {
-    "monthly": {"label": "Monthly", "price_cents": 300, "months": 1},
-    "six_months": {"label": "6 months", "price_cents": 1300, "months": 6},
-    "yearly": {"label": "Yearly", "price_cents": 2500, "months": 12},
-}
+NARDOPAY_API_KEY = os.environ.get("NARDOPAY_API_KEY", "").strip()
+NARDOPAY_CREATE_PAYMENT_LINK_URL = os.environ.get(
+    "NARDOPAY_CREATE_PAYMENT_LINK_URL",
+    "https://mczqwqsvumfsneoknlep.supabase.co/functions/v1/create-payment-link-api",
+).strip()
+NARDOPAY_WEBHOOK_SECRET = os.environ.get("NARDOPAY_WEBHOOK_SECRET", "").strip()
+NARDOPAY_WEBHOOK_URL = os.environ.get("NARDOPAY_WEBHOOK_URL", "").strip()
+PLANS = pricing.SUBSCRIPTION_PLANS
 ALLOWED_EMBED_HOSTS = {
     host.strip().lower()
     for host in os.environ.get("OVARA_EMBED_HOSTS", "player.example.com").split(",")
@@ -57,12 +100,21 @@ DRAMA_SETTINGS_URL = os.environ.get(
 ).strip()
 DRAMA_LIVE_URL = os.environ.get("DRAMA_LIVE_URL", "https://li0.highperformanceconnect.shop/api/live/livedrama/v13.0.0/").strip()
 DRAMA_REDIRECT_URL = os.environ.get("DRAMA_REDIRECT_URL", "https://re0.highperformanceconnect.shop/redirect/glbr").strip()
-DRAMA_AES_KEY = os.environ.get("DRAMA_AES_KEY", "43fc9b1a3f854049").strip()
+DRAMA_AES_KEY = os.environ.get("DRAMA_AES_KEY", "").strip()
 DRAMA_CODE = os.environ.get("DRAMA_CODE", "202122").strip()
-DRAMA_MODE = os.environ.get("DRAMA_MODE", "1") == "1"
-IPTV_ORG_PLAYLIST_URL = "https://iptv-org.github.io/iptv/index.m3u"
-MOVIEBOX_SYNC = bool(os.environ.get("OVARA_MOVIEBOX_API", "").strip())
+DRAMA_MODE = os.environ.get("DRAMA_MODE", "0") == "1"
+IPTV_ORG_PLAYLIST_URL = catalog_sources.primary_iptv_url()
+MOVIEBOX_SYNC = bool(
+    providers.api_bases()
+)
+MOVIEBOX_SYNC_ON_START = os.environ.get("OVARA_MOVIEBOX_SYNC_ON_START", "1").strip() != "0"
+RADIO_BROWSER_SYNC_ON_START = os.environ.get("OVARA_RADIO_BROWSER_SYNC_ON_START", "0").strip() != "0"
+RADIO_BROWSER_SYNC_ON_DEPLOY = os.environ.get("OVARA_RADIO_BROWSER_SYNC_ON_DEPLOY", "1").strip() != "0"
+VOD_BULK_SYNC_ON_DEPLOY = os.environ.get("OVARA_VOD_BULK_SYNC_ON_DEPLOY", "0").strip() not in ("0", "false", "off")
+VOD_BULK_SYNC_ON_START = os.environ.get("OVARA_VOD_BULK_SYNC_ON_START", "0").strip() not in ("0", "false", "off")
+VOD_PAGINATION_THRESHOLD = int(os.environ.get("OVARA_VOD_PAGINATION_THRESHOLD", "500"))
 AUTO_SYNC_ON_DEPLOY = os.environ.get("OVARA_AUTO_SYNC_ON_DEPLOY", "1").strip() != "0"
+DEMO_MODE = os.environ.get("OVARA_DEMO_MODE", "1").strip() != "0"
 DEPLOY_MANIFEST_PATH = os.environ.get("OVARA_DEPLOY_MANIFEST_PATH", "catalog/deploy-manifest.json").strip()
 DEPLOY_SYNC_SECRET = os.environ.get("OVARA_DEPLOY_SYNC_SECRET", "").strip()
 ALLOWED_WEB_ORIGINS = {
@@ -76,12 +128,33 @@ ALLOWED_WEB_ORIGIN_SUFFIXES = tuple(
     if suffix.strip()
 )
 CONTENT_TYPES = {"live", "movie", "series"}
-COUNTRY_NAMES = {
-    "AE": "United Arab Emirates", "BH": "Bahrain", "DZ": "Algeria", "EG": "Egypt",
-    "IQ": "Iraq", "JO": "Jordan", "KW": "Kuwait", "LB": "Lebanon", "MA": "Morocco",
-    "MM": "Myanmar", "OM": "Oman", "PS": "Palestine", "QA": "Qatar", "SA": "Saudi Arabia",
-    "SY": "Syria", "TN": "Tunisia", "TR": "Türkiye", "YE": "Yemen",
-}
+COUNTRY_NAMES = {**country_data.ISO_COUNTRY_NAMES}
+MOVIE_GENRE_FILTERS = (
+    "Action",
+    "Adventure",
+    "Animation",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Family",
+    "Fantasy",
+    "History",
+    "Horror",
+    "Music",
+    "Mystery",
+    "Romance",
+    "Sci-Fi",
+    "Thriller",
+    "War",
+    "Western",
+)
+SERIES_GENRE_FILTERS = (
+    "Action", "Adventure", "Animation", "Anime", "Children", "Comedy", "Crime", "Documentary",
+    "Drama", "Family", "Fantasy", "Food", "History", "Horror", "Legal", "Medical", "Music",
+    "Mystery", "Nature", "News", "Reality", "Romance", "Science-Fiction", "Sports", "Supernatural",
+    "Thriller", "Travel", "War", "Western",
+)
 COUNTRY_ID_ALIASES = {
     "marroco": "Morocco", "morocco": "Morocco", "morrowco": "Morocco",
     "aljeria": "Algeria", "algeria": "Algeria", "iraq": "Iraq", "jordan": "Jordan",
@@ -103,8 +176,12 @@ def normalize_country(value):
     if isinstance(value, dict):
         value = value.get("name") or value.get("title") or value.get("code") or ""
     country = str(value or "").strip()[:80]
+    if country.upper() == "UK":
+        return "United Kingdom"
     if re.fullmatch(r"[A-Za-z]{2}", country):
-        return COUNTRY_NAMES.get(country.upper(), country.upper())
+        return country_data.country_name(country)
+    if len(country) == 2 and country.isalpha():
+        return country_data.country_name(country)
     return country
 
 
@@ -213,10 +290,8 @@ def _extract_entry_servers(entry):
 
     servers = []
     for server_index, raw_server in enumerate(raw_servers[:20], start=1):
+        name = f"Server {server_index}"
         if isinstance(raw_server, dict):
-            name = str(
-                raw_server.get("name") or raw_server.get("label") or raw_server.get("title") or f"Server {server_index}"
-            )[:60]
             candidate = (
                 raw_server.get("url")
                 or raw_server.get("source_url")
@@ -228,13 +303,29 @@ def _extract_entry_servers(entry):
         else:
             name = f"Server {server_index}"
             candidate = raw_server
+        if isinstance(raw_server, dict) and raw_server.get("provider") and raw_server.get("ref"):
+            entry = {
+                "name": name,
+                "provider": str(raw_server["provider"])[:32],
+                "ref": str(raw_server["ref"])[:200],
+                "se": int(raw_server.get("se") or 0),
+                "ep": int(raw_server.get("ep") or 0),
+            }
+            for key in ("api_base", "host", "detail", "year"):
+                value = raw_server.get(key)
+                if key == "year":
+                    year_match = re.search(r"\b(?:19|20)\d{2}\b", str(value or ""))
+                    if year_match:
+                        entry[key] = year_match.group(0)
+                elif isinstance(value, str) and value.strip():
+                    entry[key] = value.strip()[:500]
+            servers.append(entry)
+            continue
         url = valid_public_url(candidate)
         if not url or not _is_playable_media_url(url):
             continue
-        if re.fullmatch(r"\d+(?:\.\d+)?", name or ""):
-            name = f"Server {server_index}"
-        servers.append({"name": name[:60], "url": url})
-    return servers[:10]
+        servers.append({"name": name, "url": url})
+    return renumber_servers(servers[:10])
 
 
 def _normalize_entry(entry, index=0):
@@ -464,8 +555,6 @@ def manifest_records(payload):
         unique.append((collection, entries))
 
     record_count = sum(len(entries) for _, entries in unique)
-    if record_count > 150000:
-        raise ValueError("Catalog must contain at most 150,000 entries per source.")
     if record_count == 0:
         raise ValueError("Nothing importable was found at that URL.")
     return [(entry, collection) for collection, entries in unique for entry in entries]
@@ -487,7 +576,7 @@ def _auto_content_type(entry, collection=""):
     return "movie"
 
 
-def fetch_catalog_url(url, timeout=90, max_entries=150000):
+def fetch_catalog_url(url, timeout=90, max_entries=1000000):
     """Fetch a catalog URL and follow common skip/page pagination for large libraries."""
     headers = {
         "User-Agent": "OvaraPlus/1.0",
@@ -578,8 +667,10 @@ def now_iso():
 
 
 def connect_db():
-    connection = sqlite3.connect(DATABASE)
+    connection = sqlite3.connect(DATABASE, timeout=120)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
     return connection
 
 
@@ -601,6 +692,122 @@ def add_months(value, months):
     month = month_index % 12 + 1
     day = min(value.day, calendar.monthrange(year, month)[1])
     return value.replace(year=year, month=month, day=day)
+
+
+def verify_nardopay_signature(raw_body, signature, secret):
+    if not secret or not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature, re.IGNORECASE):
+        return False
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature.lower())
+
+
+def apply_nardopay_event(event):
+    event_type = str(event.get("event") or "")
+    if event_type not in {"payment.completed", "subscription.renewed", "payment.failed"}:
+        return "ignored"
+    transaction_id = str(event.get("transaction_id") or "").strip()
+    metadata = event.get("metadata")
+    order_id = str(metadata.get("order_id") or "").strip() if isinstance(metadata, dict) else ""
+    if not transaction_id or not order_id:
+        raise ValueError("Webhook is missing its transaction or order reference.")
+
+    with closing(connect_db()) as db, db:
+        if db.execute(
+            "SELECT 1 FROM nardopay_events WHERE transaction_id = ? AND event = ?",
+            (transaction_id, event_type),
+        ).fetchone():
+            return "duplicate"
+        order = db.execute("SELECT * FROM payment_orders WHERE id = ?", (order_id,)).fetchone()
+        if not order:
+            raise ValueError("Webhook references an unknown payment order.")
+        if event_type == "payment.failed":
+            db.execute(
+                "INSERT INTO nardopay_events (transaction_id, event, order_id, received_at) VALUES (?, ?, ?, ?)",
+                (transaction_id, event_type, order_id, now_iso()),
+            )
+            if order["status"] == "pending":
+                db.execute("UPDATE payment_orders SET status = 'failed' WHERE id = ?", (order_id,))
+            return "recorded"
+
+        if str(event.get("currency") or "").upper() != order["currency"]:
+            raise ValueError("Webhook currency does not match the payment order.")
+        try:
+            received_amount = Decimal(str(event.get("amount")))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Webhook amount is invalid.") from None
+        if not received_amount.is_finite() or received_amount != Decimal(order["amount"]):
+            raise ValueError("Webhook amount does not match the payment order.")
+
+        db.execute(
+            "INSERT INTO nardopay_events (transaction_id, event, order_id, received_at) VALUES (?, ?, ?, ?)",
+            (transaction_id, event_type, order_id, now_iso()),
+        )
+        if str(event.get("status") or "").lower() != "completed":
+            return "recorded"
+        if order["status"] != "pending":
+            return "recorded"
+
+        plan = PLANS.get(order["plan_key"])
+        if not plan:
+            raise ValueError("Payment order has an unknown subscription plan.")
+        started = datetime.now(timezone.utc)
+        previous = db.execute(
+            "SELECT expires_at FROM subscriptions WHERE user_id = ? AND status = 'active' ORDER BY expires_at DESC LIMIT 1",
+            (order["user_id"],),
+        ).fetchone()
+        if previous:
+            previous_expiry = datetime.fromisoformat(previous["expires_at"])
+            if previous_expiry > started:
+                started = previous_expiry
+        expires = started + timedelta(days=plan["days"]) if "days" in plan else add_months(started, plan["months"])
+        db.execute(
+            """INSERT INTO subscriptions
+               (user_id, plan_key, started_at, expires_at, status, pairing_code, seats)
+               VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+            (
+                order["user_id"],
+                order["plan_key"],
+                now_iso(),
+                expires.isoformat(timespec="seconds"),
+                new_pairing_code(),
+                plan["seats"],
+            ),
+        )
+        db.execute(
+            """UPDATE payment_orders
+               SET status = 'completed', provider_transaction_id = ?, paid_at = ?
+               WHERE id = ?""",
+            (transaction_id, now_iso(), order_id),
+        )
+    return "processed"
+
+
+def _release_year(value, title=""):
+    match = re.search(r"\b(?:18|19|20|21)\d{2}\b", str(value or ""))
+    if not match:
+        match = re.search(r"\b(?:18|19|20|21)\d{2}\b", str(title or ""))
+    return int(match.group(0)) if match else 0
+
+
+def _metadata_score(value, maximum=1000000000):
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= score <= maximum:
+        return None
+    return score
+
+
+def _catalog_metadata(record, title=""):
+    record = record if isinstance(record, dict) else {}
+    return (
+        _release_year(record.get("release_year") or record.get("year"), title),
+        _metadata_score(record.get("imdb_rating") or record.get("imdb"), 10),
+        _metadata_score(record.get("tmdb_rating") or record.get("vote_average"), 10),
+        int(_metadata_score(record.get("rating_votes") or record.get("vote_count"), 2147483647) or 0),
+        _metadata_score(record.get("popularity"), 1000000000),
+    )
 
 
 def initialize_db():
@@ -630,6 +837,26 @@ def initialize_db():
                 expires_at TEXT NOT NULL,
                 status TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS payment_orders (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                plan_key TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                currency TEXT NOT NULL,
+                status TEXT NOT NULL,
+                provider_link_id TEXT,
+                checkout_url TEXT,
+                provider_transaction_id TEXT,
+                created_at TEXT NOT NULL,
+                paid_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS nardopay_events (
+                transaction_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (transaction_id, event)
+            );
             CREATE TABLE IF NOT EXISTS invoices (
                 id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id),
@@ -652,9 +879,18 @@ def initialize_db():
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 expires_at REAL NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS sync_state (
+           CREATE TABLE IF NOT EXISTS sync_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS devices (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                fingerprint_hash TEXT NOT NULL UNIQUE,
+                ip TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                last_seen TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             """
         )
@@ -665,29 +901,103 @@ def initialize_db():
             ("country", "TEXT NOT NULL DEFAULT ''"),
             ("poster_url", "TEXT NOT NULL DEFAULT ''"),
             ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("release_year", "INTEGER NOT NULL DEFAULT 0"),
+            ("imdb_rating", "REAL"),
+            ("tmdb_rating", "REAL"),
+            ("rating_votes", "INTEGER NOT NULL DEFAULT 0"),
+            ("popularity", "REAL"),
+            ("tmdb_id", "TEXT"),
+            ("genres_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("metadata_source", "TEXT NOT NULL DEFAULT ''"),
+            ("metadata_status", "TEXT NOT NULL DEFAULT ''"),
+            ("metadata_checked_at", "TEXT"),
+            ("metadata_match_score", "REAL"),
+            ("added_at", "TEXT NOT NULL DEFAULT ''"),
         ):
             if column not in content_columns:
                 db.execute(f"ALTER TABLE content ADD COLUMN {column} {definition}")
-        for row in db.execute("SELECT id, title, category, description, content_type, country, poster_url FROM content").fetchall():
+        db.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS content_type_country_title ON content (content_type, country, title);
+            CREATE INDEX IF NOT EXISTS content_enabled ON content (enabled);
+            CREATE INDEX IF NOT EXISTS content_tmdb_metadata
+                ON content (content_type, enabled, tmdb_id, metadata_status, metadata_checked_at);
+            CREATE INDEX IF NOT EXISTS content_added_at
+                ON content (content_type, enabled, added_at DESC);
+            CREATE TRIGGER IF NOT EXISTS content_added_at_insert
+            AFTER INSERT ON content
+            FOR EACH ROW
+            WHEN NEW.added_at = ''
+            BEGIN
+                UPDATE content
+                SET added_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE rowid = NEW.rowid;
+            END;
+            """
+        )
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS content_vod_rank
+               ON content (content_type, enabled, release_year DESC, imdb_rating DESC,
+                           tmdb_rating DESC, rating_votes DESC, popularity DESC)"""
+        )
+        for row in db.execute(
+            """SELECT id, title, category, description, content_type, country, poster_url, release_year,
+                      servers_json
+               FROM content"""
+        ).fetchall():
             description = row["description"] or ""
             poster_match = re.search(r"(?:^|\|\s*)Poster:\s*(https?://[^\s|]+)", description)
             poster_url = valid_image_url(row["poster_url"] or (poster_match.group(1) if poster_match else ""))
+            release_year = int(row["release_year"] or 0) or _release_year(row["title"])
+            if not release_year:
+                try:
+                    servers = json.loads(row["servers_json"] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    servers = []
+                if isinstance(servers, list):
+                    release_year = next(
+                        (
+                            year for year in
+                            (_release_year(server.get("year")) for server in servers if isinstance(server, dict))
+                            if year
+                        ),
+                        0,
+                    )
             content_type = (
                 infer_content_type(row["category"], row["id"])
                 if content_type_migration or row["content_type"] not in CONTENT_TYPES
                 else row["content_type"]
             )
             country = infer_country(row["id"], row["title"], row["country"])
-            if (poster_url, content_type, country) != (row["poster_url"], row["content_type"], row["country"]):
+            if (
+                poster_url,
+                content_type,
+                country,
+                release_year,
+            ) != (
+                row["poster_url"],
+                row["content_type"],
+                row["country"],
+                row["release_year"],
+            ):
                 db.execute(
-                    "UPDATE content SET poster_url = ?, content_type = ?, country = ? WHERE id = ?",
-                    (poster_url, content_type, country, row["id"]),
+                    """UPDATE content SET poster_url = ?, content_type = ?, country = ?,
+                       release_year = ? WHERE id = ?""",
+                    (poster_url, content_type, country, release_year, row["id"]),
                 )
         user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
         if "username" not in user_columns:
             db.execute("ALTER TABLE users ADD COLUMN username TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_username_unique ON users(username)")
-        if db.execute("SELECT COUNT(*) FROM content").fetchone()[0] == 0 and not AUTO_SYNC_ON_DEPLOY:
+        sub_columns = {row[1] for row in db.execute("PRAGMA table_info(subscriptions)")}
+        if "pairing_code" not in sub_columns:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN pairing_code TEXT")
+        if "seats" not in sub_columns:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN seats INTEGER NOT NULL DEFAULT 4")
+        db.execute("UPDATE subscriptions SET seats = 4 WHERE seats != 4")
+        db.execute("CREATE INDEX IF NOT EXISTS subscriptions_pairing_code ON subscriptions(pairing_code)")
+        db.execute("CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id)")
+        if DEMO_MODE and db.execute("SELECT COUNT(*) FROM content").fetchone()[0] == 0 and not AUTO_SYNC_ON_DEPLOY:
             samples = [
                 ("demo-1", "Midnight Signals", "Series", "A demo title for the Ovara+ catalog.", [{"name": "Demo server 1", "url": "https://player.example.com/embed/demo-1"}]),
                 ("demo-2", "The Blue Meridian", "Film", "Sample content only. Replace with licensed catalog data.", [{"name": "Demo server 1", "url": "https://player.example.com/embed/demo-2"}]),
@@ -702,31 +1012,35 @@ def initialize_db():
                     for item in samples
                 ],
             )
-        tester_email = os.environ.get("OVARA_TEST_EMAIL", "tester@ovaraplus.local").strip().lower()
-        tester = db.execute("SELECT id FROM users WHERE email = ?", (tester_email,)).fetchone()
-        if not tester:
-            db.execute(
-                "INSERT INTO users (email, username, password_hash, role, created_at) VALUES (?, 'tester', ?, 'subscriber', ?)",
-                (tester_email, password_hash(os.environ.get("OVARA_TEST_PASSWORD", "Test123456")), now_iso()),
-            )
+        if DEMO_MODE:
+            tester_email = os.environ.get("OVARA_TEST_EMAIL", "tester@ovaraplus.local").strip().lower()
             tester = db.execute("SELECT id FROM users WHERE email = ?", (tester_email,)).fetchone()
-        tester_id = tester["id"]
-        subscription = db.execute("SELECT id FROM subscriptions WHERE user_id = ?", (tester_id,)).fetchone()
-        if not subscription:
-            start = datetime.now(timezone.utc)
-            end = add_months(start, 12)
-            db.execute(
-                "INSERT INTO subscriptions (user_id, plan_key, started_at, expires_at, status) VALUES (?, 'yearly', ?, ?, 'active')",
-                (tester_id, now_iso(), end.isoformat(timespec="seconds")),
-            )
+            if not tester:
+                db.execute(
+                    "INSERT INTO users (email, username, password_hash, role, created_at) VALUES (?, 'tester', ?, 'subscriber', ?)",
+                    (tester_email, password_hash(os.environ.get("OVARA_TEST_PASSWORD", "Test123456")), now_iso()),
+                )
+                tester = db.execute("SELECT id FROM users WHERE email = ?", (tester_email,)).fetchone()
+            tester_id = tester["id"]
+            subscription = db.execute("SELECT id FROM subscriptions WHERE user_id = ?", (tester_id,)).fetchone()
+            if not subscription:
+                start = datetime.now(timezone.utc)
+                end = add_months(start, 12)
+                db.execute(
+                    "INSERT INTO subscriptions (user_id, plan_key, started_at, expires_at, status) VALUES (?, 'yearly', ?, ?, 'active')",
+                    (tester_id, now_iso(), end.isoformat(timespec="seconds")),
+                )
         if db.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0] == 0:
             email = os.environ.get("OVARA_ADMIN_EMAIL", "admin@ovaraplus.local").strip().lower()
-            password = os.environ.get("OVARA_ADMIN_PASSWORD") or secrets.token_urlsafe(15)
+            configured_password = os.environ.get("OVARA_ADMIN_PASSWORD")
+            password = configured_password or secrets.token_urlsafe(15)
             db.execute(
                 "INSERT INTO users (email, username, password_hash, role, created_at) VALUES (?, 'admin', ?, 'admin', ?)",
                 (email, password_hash(password), now_iso()),
             )
-            print(f"\nOvara+ local admin: {email}\nTemporary password: {password}\nSave it now; it is not shown again.\n", flush=True)
+            if not configured_password:
+                print(f"\nOvara+ local admin: {email}\nTemporary password: {password}\nSave it now; it is not shown again.\n", flush=True)
+        repair_vod_catalog(db)
 
 
 def drama_base_payload(extra=None):
@@ -881,6 +1195,59 @@ def normalized_channel_title(title):
     return " ".join(re.sub(r"[^\w]+", " ", value, flags=re.UNICODE).split())
 
 
+def server_identity(server):
+    if not isinstance(server, dict):
+        return str(server or "")
+    if server.get("provider") and server.get("ref"):
+        return "|".join(
+            str(server.get(key) or "")
+            for key in ("provider", "ref", "api_base", "host", "detail")
+        )
+    return server_playback_url(server) or str(server.get("url") or "")
+
+
+def renumber_servers(servers):
+    numbered = []
+    for index, server in enumerate(servers or [], start=1):
+        if not isinstance(server, dict):
+            continue
+        row = dict(server)
+        row["name"] = f"Server {index}"
+        numbered.append(row)
+    return numbered
+
+
+def normalize_all_server_names(db):
+    updated = 0
+    for row in db.execute("SELECT id, servers_json FROM content"):
+        try:
+            servers = json.loads(row["servers_json"] or "[]")
+        except json.JSONDecodeError:
+            continue
+        numbered = renumber_servers(servers)
+        if numbered != servers:
+            db.execute("UPDATE content SET servers_json = ? WHERE id = ?", (json.dumps(numbered), row["id"]))
+            updated += 1
+    return updated
+
+
+def merge_server_lists(current, incoming, max_servers=10):
+    merged = [s for s in (current or []) if isinstance(s, dict)]
+    seen = {server_identity(server) for server in merged if server_identity(server)}
+    for server in incoming or []:
+        if not isinstance(server, dict):
+            continue
+        if len(merged) >= max_servers:
+            break
+        ident = server_identity(server)
+        if ident and ident in seen:
+            continue
+        if ident:
+            seen.add(ident)
+        merged.append(server)
+    return renumber_servers(merged[:max_servers])
+
+
 def playlist_channel_keys(tvg_id, title, country):
     keys = []
     if tvg_id:
@@ -984,8 +1351,6 @@ def parse_iptv_org_playlist(playlist_text):
         pending = None
         pending_headers = {}
         pending_group = ""
-        if len(entries) >= 30000:
-            raise ValueError("IPTV-org playlist exceeded the 30,000-channel safety limit.")
 
     if not entries:
         raise ValueError("IPTV-org playlist contains no usable channels.")
@@ -998,7 +1363,15 @@ def parse_iptv_org_playlist(playlist_text):
         if match is None:
             identity = next((key for key in entry["keys"] if key.startswith("id:")), entry["keys"][0])
             digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
-            entry["content_id"] = "iptvorg-" + digest
+            if m3u_radio._is_radio_group(entry["category"], entry["title"]):
+                entry["content_id"] = "radio-iptv-" + digest
+                entry["category"] = (
+                    "Radio · " + str(entry["category"])[:50]
+                    if entry.get("category")
+                    else "Radio"
+                )
+            else:
+                entry["content_id"] = "iptvorg-" + digest
             entry["servers"] = []
             merged.append(entry)
             match = entry
@@ -1008,17 +1381,20 @@ def parse_iptv_org_playlist(playlist_text):
         if url_key not in seen_urls and len(match["servers"]) < 10:
             seen_urls.add(url_key)
             match["servers"].append({
-                "name": "IPTV-org " + str(len(match["servers"]) + 1),
+                "name": "Server " + str(len(match["servers"]) + 1),
                 "source_url": entry["url"],
                 "headers": entry["headers"],
             })
+
+    for entry in merged:
+        entry["servers"] = renumber_servers(entry["servers"])
 
     normalized = [
         (
             entry["content_id"],
             entry["title"],
             entry["category"],
-            "Imported from the IPTV-org public playlist.",
+            "Synced from a public playlist.",
             json.dumps(entry["servers"]),
             "live",
             entry["country"],
@@ -1030,23 +1406,53 @@ def parse_iptv_org_playlist(playlist_text):
     return normalized, len(entries) - len(merged)
 
 
-def iptv_org_catalog():
+def _fetch_playlist_text(url, timeout=90):
     request = urllib.request.Request(
-        IPTV_ORG_PLAYLIST_URL,
+        url,
         headers={"Accept": "audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain", "User-Agent": "OvaraPlus-Prototype/1.0"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            body = response.read(20 * 1024 * 1024 + 1)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
     except urllib.error.URLError as error:
-        raise ValueError("Could not reach the IPTV-org playlist: " + str(error.reason)) from error
-    if len(body) > 20 * 1024 * 1024:
-        raise ValueError("IPTV-org playlist exceeded the 20 MB import limit.")
+        raise ValueError("Could not reach playlist: " + str(error.reason)) from error
     try:
-        playlist_text = body.decode("utf-8-sig")
+        return body.decode("utf-8-sig")
     except UnicodeDecodeError as error:
-        raise ValueError("IPTV-org playlist is not valid UTF-8.") from error
-    return parse_iptv_org_playlist(playlist_text)
+        raise ValueError("Playlist is not valid UTF-8: " + url) from error
+
+
+def iptv_org_catalog():
+    merged = []
+    seen_ids = set()
+    parse_skipped = 0
+    sources = 0
+    for url in catalog_sources.iptv_playlist_urls():
+        try:
+            playlist_text = _fetch_playlist_text(url)
+        except ValueError as error:
+            print(f"[iptv-sync] skip {url}: {error}", flush=True)
+            continue
+        if not playlist_text.lstrip("\ufeff \r\n").startswith("#EXTM3U"):
+            print(f"[iptv-sync] skip {url}: not an M3U playlist", flush=True)
+            continue
+        try:
+            normalized, duplicates = parse_iptv_org_playlist(playlist_text)
+        except ValueError as error:
+            print(f"[iptv-sync] skip {url}: {error}", flush=True)
+            continue
+        sources += 1
+        parse_skipped += duplicates
+        for row in normalized:
+            content_id = row[0]
+            if content_id in seen_ids:
+                continue
+            seen_ids.add(content_id)
+            merged.append(row)
+    if not merged:
+        raise ValueError("No IPTV playlists could be imported.")
+    print(f"[iptv-sync] merged {len(merged)} channels from {sources} playlist(s)", flush=True)
+    return merged, parse_skipped
 
 
 def _servers_have_playable_url(servers_json):
@@ -1082,15 +1488,30 @@ def merge_playlist_catalog(db, normalized, duplicates=0):
         if existing_id:
             duplicates += 1
             existing_row = existing_by_id.get(existing_id)
-            if existing_row and not _servers_have_playable_url(existing_row["servers_json"]):
-                if _servers_have_playable_url(servers_json):
+            if existing_row:
+                try:
+                    current_servers = json.loads(existing_row["servers_json"] or "[]")
+                except json.JSONDecodeError:
+                    current_servers = []
+                try:
+                    incoming_servers = json.loads(servers_json or "[]")
+                except json.JSONDecodeError:
+                    incoming_servers = []
+                merged_servers = merge_server_lists(current_servers, incoming_servers)
+                update_servers = merged_servers != current_servers
+                if not update_servers and not _servers_have_playable_url(existing_row["servers_json"]):
+                    update_servers = _servers_have_playable_url(servers_json)
+                    if update_servers:
+                        merged_servers = renumber_servers(incoming_servers)
+                if update_servers:
                     db.execute(
-                        "UPDATE content SET servers_json = ?, category = ?, poster_url = COALESCE(NULLIF(poster_url, ''), ?) WHERE id = ?",
-                        (servers_json, category, poster_url, existing_id),
+                        """UPDATE content SET servers_json = ?, category = ?, poster_url = COALESCE(NULLIF(poster_url, ''), ?),
+                           description = COALESCE(NULLIF(description, ''), ?) WHERE id = ?""",
+                        (json.dumps(merged_servers), category, poster_url, description, existing_id),
                     )
                     existing_by_id[existing_id] = {
                         **dict(existing_row),
-                        "servers_json": servers_json,
+                        "servers_json": json.dumps(merged_servers),
                     }
                     repaired += 1
             continue
@@ -1143,6 +1564,8 @@ def deploy_manifest_sources():
     manifest_url = os.environ.get("OVARA_MOVIES_SERIES_MANIFEST_URL", "").strip()
     if manifest_url:
         sources.append(("url", manifest_url))
+    for url in catalog_sources.vod_manifest_urls():
+        sources.append(("url", url))
     return sources
 
 
@@ -1156,16 +1579,14 @@ def load_deploy_manifest_payload(source_kind, source_value):
             raise ValueError("Movies/series manifest URL must be public HTTP or HTTPS.")
         request = urllib.request.Request(url, headers={"User-Agent": "OvaraPlus/1.0", "Accept": "application/json"})
         with urllib.request.urlopen(request, timeout=30) as response:
-            return json.loads(response.read(10 * 1024 * 1024).decode("utf-8"))
+           return json.loads(response.read().decode("utf-8"))
     raise ValueError("Unknown deploy manifest source.")
 
 
 def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manifest import", force_content_type=None):
     # payload may already be a flat list of normalized entries from fetch_catalog_url.
     if isinstance(payload, list) and payload and all(isinstance(item, dict) and item.get("title") for item in payload[:5]):
-        records = [(item, item.get("collection") or "") for item in payload]
-        if len(payload) > 150000:
-            raise ValueError("Catalog must contain at most 150,000 entries per source.")
+       records = [(item, item.get("collection") or "") for item in payload]
     else:
         records = manifest_records(payload)
     imported = 0
@@ -1191,6 +1612,9 @@ def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manif
             content_type = forced
         else:
             content_type = _auto_content_type(entry, collection)
+        if content_type in ("movie", "series") and providers.is_vod_junk_item(entry):
+            skipped += 1
+            continue
         if content_type == "movie":
             movies += 1
         elif content_type == "series":
@@ -1207,6 +1631,7 @@ def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manif
         poster_url = valid_public_url(poster_value) or valid_image_url(poster_value)
         description = str(entry.get("description") or entry.get("plot") or "")[:1000]
         servers = _extract_entry_servers(entry)
+        release_year, imdb_rating, tmdb_rating, rating_votes, popularity = _catalog_metadata(entry, title)
         external_id = str(
             entry.get("id")
             or entry.get("imdb_id")
@@ -1228,6 +1653,11 @@ def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manif
             content_type,
             country,
             poster_url,
+            release_year,
+            imdb_rating,
+            tmdb_rating,
+            rating_votes,
+            popularity,
             content_id,
         )
         if existing:
@@ -1235,35 +1665,52 @@ def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manif
             updated += 1
         else:
             insert_rows.append(
-                (content_id, title, category, description, json.dumps(servers), content_type, country, poster_url)
+                (
+                    content_id, title, category, description, json.dumps(servers), content_type,
+                    country, poster_url, release_year, imdb_rating, tmdb_rating, rating_votes, popularity,
+                )
             )
             imported += 1
         if len(insert_rows) >= 500:
             db.executemany(
                 """INSERT INTO content
-                   (id, title, category, description, servers_json, content_type, country, poster_url, enabled)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                   (id, title, category, description, servers_json, content_type, country, poster_url,
+                    release_year, imdb_rating, tmdb_rating, rating_votes, popularity, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
                 insert_rows,
             )
             insert_rows.clear()
         if len(update_rows) >= 500:
             db.executemany(
                 """UPDATE content SET title=?, category=?, description=?, servers_json=?,
-                   content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
+                   content_type=?, country=?, poster_url=?,
+                   release_year=COALESCE(NULLIF(?, 0), release_year),
+                   imdb_rating=COALESCE(?, imdb_rating),
+                   tmdb_rating=COALESCE(?, tmdb_rating),
+                   rating_votes=MAX(rating_votes, ?),
+                   popularity=COALESCE(?, popularity),
+                   enabled=1 WHERE id=?""",
                 update_rows,
             )
             update_rows.clear()
     if insert_rows:
         db.executemany(
             """INSERT INTO content
-               (id, title, category, description, servers_json, content_type, country, poster_url, enabled)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+               (id, title, category, description, servers_json, content_type, country, poster_url,
+                release_year, imdb_rating, tmdb_rating, rating_votes, popularity, enabled)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
             insert_rows,
         )
     if update_rows:
         db.executemany(
             """UPDATE content SET title=?, category=?, description=?, servers_json=?,
-               content_type=?, country=?, poster_url=?, enabled=1 WHERE id=?""",
+               content_type=?, country=?, poster_url=?,
+               release_year=COALESCE(NULLIF(?, 0), release_year),
+               imdb_rating=COALESCE(?, imdb_rating),
+               tmdb_rating=COALESCE(?, tmdb_rating),
+               rating_votes=MAX(rating_votes, ?),
+               popularity=COALESCE(?, popularity),
+               enabled=1 WHERE id=?""",
             update_rows,
         )
     if admin_user_id:
@@ -1286,22 +1733,1144 @@ def import_manifest_payload(db, payload, admin_user_id=None, audit_action="Manif
         "live": live,
     }
 
+def provider_title_key(title, content_type="movie", year=""):
+    base = re.sub(r"[^\w]+", " ", str(title or "").casefold(), flags=re.UNICODE)
+    base = re.sub(
+        r"\b(?:4k|uhd|fhd|hd|sd|480p|720p|1080p|2160p|cam|hdcam|webrip|web-dl|bluray|brrip|xvid|x264|x265|hevc)\b",
+        " ", base,
+    )
+    year_match = re.search(r"\b(?:19|20)\d{2}\b", str(year or "")) or re.search(r"\b(?:19|20)\d{2}\b", base)
+    base = re.sub(r"\b(?:19|20)\d{2}\b", " ", base)
+    return content_type + "|" + " ".join(base.split()) + "|" + (year_match.group(0) if year_match else "")
 
-def sync_iptv_org_into_db(db, admin_user_id=None):
-    normalized, playlist_duplicates = iptv_org_catalog()
-    imported, playlist_duplicates, total, repaired = merge_playlist_catalog(db, normalized, playlist_duplicates)
+
+def _provider_title_identity(title, content_type="movie"):
+    key = provider_title_key(title, content_type)
+    return key.rsplit("|", 1)[0]
+
+
+def _provider_record_year(title, servers=None, record_year=""):
+    match = re.search(r"\b(?:19|20)\d{2}\b", str(record_year or ""))
+    if not match:
+        match = re.search(r"\b(?:19|20)\d{2}\b", str(title or ""))
+    if not match:
+        for server in servers or ():
+            if isinstance(server, dict):
+                match = re.search(r"\b(?:19|20)\d{2}\b", str(server.get("year") or ""))
+                if match:
+                    break
+    return match.group(0) if match else ""
+
+
+def reclassify_series_from_catalog(db):
+    """Mark MovieBox rows as series when their subject id appears on /tv-series."""
+    try:
+        series_ids = providers.collect_series_subject_ids()
+    except ValueError:
+        series_ids = set()
+    if not series_ids:
+        return 0
+    updated = 0
+    for row in db.execute(
+        "SELECT id, servers_json FROM content WHERE enabled = 1 AND content_type = 'movie'"
+    ):
+        try:
+            servers = json.loads(row["servers_json"] or "[]")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(servers, list):
+            continue
+        for server in servers:
+            if not isinstance(server, dict):
+                continue
+            if server.get("provider") != "moviebox":
+                continue
+            ref = str(server.get("ref") or "").strip()
+            if ref and ref in series_ids:
+                db.execute(
+                    "UPDATE content SET content_type = 'series', category = CASE WHEN category IN ('', 'Movies') THEN 'Series' ELSE category END WHERE id = ?",
+                    (row["id"],),
+                )
+                updated += 1
+                break
+    return updated
+
+
+def repair_vod_catalog(db):
+    """Hide junk VOD and move mis-tagged series out of Movies."""
+    disabled = reclassified = 0
+    rows = db.execute(
+        "SELECT id, title, content_type, category FROM content WHERE enabled = 1 AND content_type IN ('movie', 'series')"
+    ).fetchall()
+    for row in rows:
+        title = row["title"]
+        if providers.is_vod_junk_item({"title": title, "category": row["category"]}):
+            db.execute("UPDATE content SET enabled = 0 WHERE id = ?", (row["id"],))
+            disabled += 1
+            continue
+        inferred = providers.infer_vod_content_type(title, row["content_type"])
+        if inferred and inferred != row["content_type"]:
+            category = row["category"] or ""
+            if category in ("Movies", "Series", ""):
+                category = "Series" if inferred == "series" else "Movies"
+            db.execute(
+                "UPDATE content SET content_type = ?, category = ? WHERE id = ?",
+                (inferred, category[:60], row["id"]),
+            )
+            reclassified += 1
+    return {"disabled_junk": disabled, "reclassified": reclassified}
+
+
+def upsert_provider_records(db, records):
+    """Merge provider rows. Duplicates collapse into one entry and their
+    streams stack up as Server 1..N instead of creating new rows."""
+    existing = {}
+    for row in db.execute(
+        "SELECT id, title, content_type, servers_json FROM content WHERE content_type != 'live'"
+    ):
+        try:
+            row_servers = json.loads(row["servers_json"] or "[]")
+        except json.JSONDecodeError:
+            row_servers = []
+        identity = _provider_title_identity(row["title"], row["content_type"])
+        existing.setdefault(identity, []).append(
+            (_provider_record_year(row["title"], row_servers), row)
+        )
+    added = merged = 0
+    for record in records:
+        content_type = record.get("content_type") or "movie"
+        title = str(record.get("title") or "").strip()[:200]
+        if not title or providers.is_vod_junk_item(record):
+            continue
+        incoming = _extract_entry_servers(record)
+        if not incoming or all(
+            str(server.get("provider") or "").casefold() in {"tmdb", "tvmaze"}
+            for server in incoming
+        ):
+            continue
+        release_year, imdb_rating, tmdb_rating, rating_votes, popularity = _catalog_metadata(record, title)
+        year = str(release_year or _provider_record_year(title, incoming, record.get("year")))
+        identity = _provider_title_identity(title, content_type)
+        key = provider_title_key(title, content_type, year)
+        poster = valid_public_url(record.get("poster_url"))
+        candidates = existing.get(identity, [])
+        row = None
+        matching_year = [candidate for candidate_year, candidate in candidates if candidate_year == year and year]
+        if matching_year:
+            row = matching_year[0]
+        else:
+            unknown_year = [candidate for candidate_year, candidate in candidates if not candidate_year]
+            if len(unknown_year) == 1:
+                row = unknown_year[0]
+            elif not year and len(candidates) == 1:
+                row = candidates[0][1]
+        if row is None:
+            explicit_id = str(record.get("id") or "").strip()[:160]
+            if explicit_id:
+                content_id = explicit_id
+            else:
+                content_id = "media-" + hashlib.sha256((content_type + ":" + key).encode("utf-8")).hexdigest()[:24]
+            db.execute(
+                """INSERT INTO content
+                   (id, title, category, description, servers_json, content_type, country, poster_url,
+                    release_year, imdb_rating, tmdb_rating, rating_votes, popularity, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT(id) DO NOTHING""",
+                (content_id, title, str(record.get("category") or "Movies")[:60],
+                 str(record.get("description") or "")[:1000], json.dumps(incoming), content_type,
+                 normalize_country(record.get("country")), poster, release_year, imdb_rating,
+                 tmdb_rating, rating_votes, popularity),
+            )
+            fresh = db.execute(
+                "SELECT id, title, content_type, servers_json FROM content WHERE id = ?", (content_id,)
+            ).fetchone()
+            if fresh:
+                existing.setdefault(identity, []).append((year, fresh))
+                added += 1
+            continue
+        current = [s for s in json.loads(row["servers_json"] or "[]") if isinstance(s, dict)]
+        def server_identity(server):
+            if server.get("provider") and server.get("ref"):
+                return "|".join(
+                    str(server.get(k) or "")
+                    for k in ("provider", "ref", "api_base", "host")
+                )
+            return server.get("ref") or server_playback_url(server)
+
+        seen = {server_identity(s) for s in current}
+        for server in incoming:
+            if len(current) >= 10:
+                break
+            ident = server_identity(server)
+            if ident and ident not in seen:
+                seen.add(ident)
+                current.append(server)
+        current = renumber_servers(current[:10])
+        category = str(record.get("category") or ("Series" if content_type == "series" else "Movies"))[:60]
+        description = str(record.get("description") or "")[:1000]
+        if content_type == "series" and row["content_type"] == "movie":
+            db.execute(
+                """UPDATE content SET servers_json = ?, poster_url = COALESCE(NULLIF(poster_url, ''), ?),
+                   description = COALESCE(NULLIF(description, ''), ?),
+                   release_year = COALESCE(NULLIF(release_year, 0), ?),
+                   imdb_rating = COALESCE(?, imdb_rating),
+                   tmdb_rating = COALESCE(?, tmdb_rating),
+                   rating_votes = MAX(rating_votes, ?),
+                   popularity = COALESCE(?, popularity),
+                   content_type = 'series', category = ? WHERE id = ?""",
+                (
+                    json.dumps(current[:10]), poster, description, release_year, imdb_rating, tmdb_rating,
+                    rating_votes, popularity, category if category else "Series", row["id"],
+                ),
+            )
+        else:
+            db.execute(
+                """UPDATE content SET servers_json = ?, poster_url = COALESCE(NULLIF(poster_url, ''), ?),
+                   description = COALESCE(NULLIF(description, ''), ?),
+                   release_year = COALESCE(NULLIF(release_year, 0), ?),
+                   imdb_rating = COALESCE(?, imdb_rating),
+                   tmdb_rating = COALESCE(?, tmdb_rating),
+                   rating_votes = MAX(rating_votes, ?),
+                   popularity = COALESCE(?, popularity) WHERE id = ?""",
+                (
+                    json.dumps(current[:10]), poster, description, release_year, imdb_rating, tmdb_rating,
+                    rating_votes, popularity, row["id"],
+                ),
+            )
+        merged += 1
+    return added, merged
+
+
+def sync_providers_into_db(db=None, admin_user_id=None):
+    imported = 0
+    merged_dupes = 0
+
+    def ingest_batch(batch):
+        nonlocal imported, merged_dupes
+        if not batch:
+            return
+        with connect_db() as batch_db:
+            added, dupes = upsert_provider_records(batch_db, batch)
+            batch_db.commit()
+        imported += added
+        merged_dupes += dupes
+
+    records = providers.collect(on_batch=ingest_batch)
+    if not records and imported == 0 and merged_dupes == 0:
+        return {"imported": 0, "merged": 0, "total": 0}
+    def finalize(write_db):
+        series_from_api = reclassify_series_from_catalog(write_db)
+        repair = repair_vod_catalog(write_db)
+        repair["series_from_catalog"] = series_from_api
+        total = write_db.execute("SELECT COUNT(*) FROM content WHERE content_type != 'live' AND enabled = 1").fetchone()[0]
+        series = write_db.execute(
+            "SELECT COUNT(*) FROM content WHERE enabled = 1 AND content_type = 'series'"
+        ).fetchone()[0]
+        if admin_user_id:
+            write_db.execute(
+                "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    admin_user_id,
+                    "provider-sync",
+                    "MovieBox sync",
+                    (
+                        f"Added {imported}; merged {merged_dupes} duplicates; "
+                        f"disabled_junk {repair['disabled_junk']}; reclassified {repair['reclassified']}; "
+                        f"series {series}"
+                    ),
+                    now_iso(),
+                ),
+            )
+        return total, repair, series
+
+    if db is None:
+        with connect_db() as write_db:
+            total, repair, series = finalize(write_db)
+            write_db.commit()
+    else:
+        total, repair, series = finalize(db)
+    return {
+        "imported": imported,
+        "merged": merged_dupes,
+        "total": total,
+        "series": series,
+        "repair": repair,
+    }
+
+
+def vod_catalog_size(db):
+    return db.execute(
+        "SELECT COUNT(*) FROM content WHERE enabled = 1 AND content_type IN ('movie', 'series')"
+    ).fetchone()[0]
+
+
+def catalog_item_from_row(row, include_servers):
+    item = dict(row)
+    servers_json = item.pop("servers_json")
+    try:
+        item["genres"] = json.loads(item.pop("genres_json", "[]") or "[]")
+    except (TypeError, json.JSONDecodeError):
+        item["genres"] = []
+    if include_servers:
+        try:
+            item["servers"] = renumber_servers(json.loads(servers_json or "[]"))
+        except json.JSONDecodeError:
+            item["servers"] = []
+    else:
+        item["servers"] = []
+    return item
+
+
+RADIO_MATCH_SQL = (
+    "(id LIKE 'radio-%' OR category LIKE 'Radio%' OR LOWER(category) LIKE '%radio%' "
+    "OR (LOWER(category) IN ('music', 'news') AND LOWER(title) LIKE '%radio%') "
+    "OR LOWER(title) GLOB '[0-9][0-9]fm' OR LOWER(title) GLOB '[0-9][0-9][0-9]fm' "
+    "OR LOWER(title) GLOB '[0-9][0-9][0-9][0-9]fm' OR LOWER(title) LIKE '% fm' "
+    "OR LOWER(title) LIKE '% am')"
+)
+LIVE_TV_EXCLUDE_RADIO_SQL = "NOT " + RADIO_MATCH_SQL
+PLAYABLE_VOD_SOURCE_SQL = """
+EXISTS (
+    SELECT 1 FROM json_each(content.servers_json) AS vod_server
+    WHERE COALESCE(json_extract(vod_server.value, '$.provider'), '') NOT IN ('tmdb', 'tvmaze')
+      AND (
+          COALESCE(json_extract(vod_server.value, '$.url'), '') != ''
+          OR COALESCE(json_extract(vod_server.value, '$.source_url'), '') != ''
+          OR COALESCE(json_extract(vod_server.value, '$.ref'), '') != ''
+      )
+)
+"""
+
+
+def catalog_view_filters(section):
+    section = (section or "live").strip().lower()
+    if section == "radio":
+        return "live", True, False
+    if section in ("movie", "movies"):
+        return "movie", False, False
+    if section == "series":
+        return "series", False, False
+    return "live", False, True
+
+
+def repair_radio_live_separation(db):
+    """Move obvious radio rows out of the Live TV bucket."""
+    rows = db.execute(
+        "SELECT id, title, category FROM content WHERE enabled = 1 AND content_type = 'live'"
+    ).fetchall()
+    fixed = 0
+    for row in rows:
+        category_text = str(row["category"] or "")
+        if str(row["id"]).startswith("radio-"):
+            continue
+        if not (
+            m3u_radio._is_radio_group(category_text, row["title"])
+            or "radio" in category_text.casefold()
+        ):
+            continue
+        tag = str(row["category"] or "Station")[:50]
+        category = ("Radio · " + tag) if not str(row["category"] or "").startswith("Radio") else row["category"]
+        new_id = row["id"]
+        if not str(row["id"]).startswith("radio-"):
+            digest = hashlib.sha256(str(row["id"]).encode("utf-8")).hexdigest()[:24]
+            new_id = "radio-iptv-" + digest
+        conflict = db.execute("SELECT id FROM content WHERE id = ?", (new_id,)).fetchone()
+        if conflict and conflict["id"] != row["id"]:
+            db.execute("UPDATE content SET enabled = 0 WHERE id = ?", (row["id"],))
+            fixed += 1
+            continue
+        db.execute(
+            "UPDATE content SET id = ?, category = ? WHERE id = ?",
+            (new_id, str(category)[:60], row["id"]),
+        )
+        fixed += 1
+    return fixed
+
+
+def normalize_stored_countries(db):
+    updated = 0
+    for row in db.execute("SELECT id, country FROM content WHERE country IS NOT NULL AND country != ''"):
+        raw = str(row["country"] or "").strip()
+        if not raw:
+            continue
+        full = normalize_country(raw)
+        if full and full != raw:
+            db.execute("UPDATE content SET country = ? WHERE id = ?", (full[:80], row["id"]))
+            updated += 1
+    return updated
+
+
+def detect_client_country(handler):
+    for header in ("CF-IPCountry", "CloudFront-Viewer-Country", "X-Country-Code", "X-Appengine-Country"):
+        raw = str(handler.headers.get(header) or "").strip().upper()
+        if len(raw) == 2 and raw not in ("XX", "T1"):
+            name = normalize_country(raw)
+            if name:
+                return name
+    return ""
+
+
+_TVMAZE_SHOW_CACHE = {}
+
+
+def fetch_tvmaze_show_id(title):
+    cleaned = re.sub(r"\s*\(\d{4}\)\s*$", "", str(title or "")).strip()
+    if not cleaned:
+        return ""
+    key = cleaned.lower()
+    if key in _TVMAZE_SHOW_CACHE:
+        return _TVMAZE_SHOW_CACHE[key]
+    url = "https://api.tvmaze.com/search/shows?" + urllib.parse.urlencode({"q": cleaned})
+    request = urllib.request.Request(url, headers={"User-Agent": "OvaraPlus/1.0", "Accept": "application/json"})
+    show_id = ""
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
+        if isinstance(payload, list) and payload:
+            show = (payload[0] or {}).get("show") or {}
+            show_id = str(show.get("id") or "")
+    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, TimeoutError, ValueError):
+        show_id = ""
+    if len(_TVMAZE_SHOW_CACHE) > 500:
+        _TVMAZE_SHOW_CACHE.clear()
+    _TVMAZE_SHOW_CACHE[key] = show_id
+    return show_id
+
+
+def fetch_tvmaze_episodes(show_id):
+    url = f"https://api.tvmaze.com/shows/{urllib.parse.quote(str(show_id))}/episodes"
+    request = urllib.request.Request(url, headers={"User-Agent": "OvaraPlus/1.0", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            payload = json.loads(response.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, TimeoutError) as error:
+        raise ValueError("Could not load episodes from TVMaze.") from error
+    episodes = []
+    for row in payload or []:
+        if not isinstance(row, dict):
+            continue
+        season = int(row.get("season") or 1)
+        number = int(row.get("number") or 1)
+        name = str(row.get("name") or f"Episode {number}")[:200]
+        episodes.append({"season": season, "episode": number, "title": name})
+    episodes.sort(key=lambda item: (item["season"], item["episode"]))
+    return episodes
+
+
+def content_is_live_stream(content_id, content_type):
+    if str(content_type) == "live":
+        return True
+    cid = str(content_id or "")
+    return cid.startswith("radio-") or cid.startswith("radio.")
+
+
+def catalog_movie_picks(db, limit=16, query=""):
+    """Return only quality-gated local titles when live TMDB discovery is unavailable."""
+    limit = max(1, min(int(limit or 16), 40))
+    cleaned = str(query or "").replace("%", "").replace("_", "").strip()
+    _total, rows = fetch_catalog_page(
+        db, content_type="movie", offset=0, limit=limit, query=cleaned,
+    )
+    items = []
+    for row in rows:
+        blob = f"{row['title']} {row['description'] or ''}"
+        year_match = re.search(r"\b(?:18|19|20|21)\d{2}\b", blob)
+        items.append({
+            "content_id": row["id"],
+            "title": row["title"],
+            "year": row["release_year"] or (year_match.group(0) if year_match else ""),
+            "imdb_rating": row["imdb_rating"],
+            "vote_average": row["tmdb_rating"],
+            "rating_votes": row["rating_votes"],
+            "popularity": row["popularity"],
+            "overview": (row["description"] or "")[:400],
+            "poster_url": row["poster_url"] or "",
+            "search_query": row["title"],
+        })
+    return {"source": "catalog", "items": items}
+
+
+def catalog_series_picks(db, limit=16, query=""):
+    limit = max(1, min(int(limit or 16), 40))
+    cleaned = str(query or "").replace("%", "").replace("_", "").strip()
+    _total, rows = fetch_catalog_page(
+        db, content_type="series", offset=0, limit=limit, query=cleaned,
+    )
+    items = []
+    for row in rows:
+        blob = f"{row['title']} {row['description'] or ''}"
+        year_match = re.search(r"\b(?:18|19|20|21)\d{2}\b", blob)
+        items.append({
+            "content_id": row["id"],
+            "title": row["title"],
+            "year": row["release_year"] or (year_match.group(0) if year_match else ""),
+            "imdb_rating": row["imdb_rating"],
+            "vote_average": row["tmdb_rating"],
+            "rating_votes": row["rating_votes"],
+            "popularity": row["popularity"],
+            "overview": (row["description"] or "")[:400],
+            "poster_url": row["poster_url"] or "",
+            "search_query": row["title"],
+        })
+    return {"source": "catalog", "kind": "series", "items": items}
+
+
+def attach_catalog_ids(db, items, content_type):
+    for item in items or []:
+        if not isinstance(item, dict) or item.get("content_id"):
+            continue
+        title = str(item.get("title") or "").strip()
+        if len(title) < 2:
+            continue
+        row = db.execute(
+            """SELECT id FROM content
+               WHERE enabled = 1 AND content_type = ? AND title = ?
+               LIMIT 1""",
+            (content_type, title[:200]),
+        ).fetchone()
+        if row:
+            item["content_id"] = row["id"]
+
+
+def vod_catalog_order_sql(content_type, query=""):
+    """Newest titles first, with TMDB popularity and ratings ranking each year."""
+    if content_type not in ("movie", "series"):
+        return "content_type, country, title", []
+    recency = "COALESCE(NULLIF(release_year, 0), 0) DESC"
+    ratings = (
+        "COALESCE(popularity, 0) DESC, COALESCE(rating_votes, 0) DESC, "
+        "COALESCE(imdb_rating, -1) DESC, COALESCE(tmdb_rating, -1) DESC"
+    )
+    order_params = []
+    q = str(query or "").strip()
+    if q:
+        like = "%" + q.replace("%", "").replace("_", "")[:120] + "%"
+        order_sql = (
+            f"CASE WHEN title LIKE ? THEN 0 WHEN description LIKE ? THEN 1 "
+            f"WHEN category LIKE ? THEN 2 ELSE 3 END, {recency}, {ratings}, title COLLATE NOCASE"
+        )
+        order_params.extend([like, like, like])
+        return order_sql, order_params
+    return f"{recency}, {ratings}, title COLLATE NOCASE", order_params
+
+
+def fetch_catalog_page(
+    db,
+    *,
+    content_type=None,
+    offset=0,
+    limit=30,
+    query="",
+    country="",
+    category="",
+    prefer_country="",
+    admin=False,
+    ids=None,
+    radio_only=False,
+    live_tv_only=False,
+    sort="",
+):
+    clauses = []
+    params = []
+    if not admin:
+        clauses.append("enabled = 1")
+    if content_type in ("movie", "series") and not admin:
+        clauses.append(PLAYABLE_VOD_SOURCE_SQL)
+        clauses.append("tmdb_id IS NOT NULL")
+        junk_title_terms = {
+            str(term).strip().casefold()
+            for term in providers.VOD_JUNK_TERMS
+            if str(term).strip()
+        } | {
+            "playlist", "mixtape", "full album", "reaction video", "recap video",
+            "review video", "music video", "visualizer video", "lyrics video",
+            "lesson", "trailer only", "behind the scenes only",
+        }
+        clauses.extend(
+            "LOWER(COALESCE(title, '')) NOT LIKE ?" for _term in junk_title_terms
+        )
+        params.extend("%" + term + "%" for term in sorted(junk_title_terms))
+        title_lower = "LOWER(COALESCE(title, ''))"
+        clauses.append(
+            f"NOT ({title_lower} LIKE '%dj %' AND "
+            f"({title_lower} LIKE '% ft %' OR {title_lower} LIKE '% feat %' "
+            f"OR {title_lower} LIKE '% featuring %'))"
+        )
+        clauses.append(
+            f"NOT ({title_lower} LIKE '%compilation%' AND "
+            f"({title_lower} LIKE '%audio%' OR {title_lower} LIKE '%music%' "
+            f"OR {title_lower} LIKE '%song%' OR {title_lower} LIKE '%non-stop%' "
+            f"OR {title_lower} LIKE '%nonstop%'))"
+        )
+        clauses.extend((
+            "release_year >= ?",
+            "release_year <= ?",
+        ))
+        params.extend((1985, datetime.now().year + 1))
+        if not query:
+            clauses.append("LOWER(COALESCE(category, '')) != 'archive'")
+            if sort != "recent":
+                clauses.extend((
+                    "rating_votes >= 500",
+                    "MAX(COALESCE(tmdb_rating, 0), COALESCE(imdb_rating, 0)) >= 6",
+                ))
+    if radio_only:
+        clauses.append("content_type = 'live'")
+        clauses.append(RADIO_MATCH_SQL)
+    elif live_tv_only:
+        clauses.append("content_type = 'live'")
+        clauses.append(LIVE_TV_EXCLUDE_RADIO_SQL)
+    elif content_type:
+        clauses.append("content_type = ?")
+        params.append(content_type)
+    if query:
+        cleaned = query.replace("%", "").replace("_", "").strip()
+        tokens = [t for t in re.split(r"\s+", cleaned) if t][:6]
+        strong = [t for t in tokens if len(t) >= 3 and not t.isdigit()]
+        if not strong:
+            strong = [t for t in tokens if len(t) >= 2][:4]
+        if content_type in ("movie", "series") and strong:
+            clauses.append("(" + " AND ".join("title LIKE ?" for _token in strong) + ")")
+            params.extend("%" + token[:80] + "%" for token in strong)
+        elif cleaned:
+            phrase = "%" + cleaned[:160] + "%"
+            clauses.append("(title LIKE ? OR category LIKE ?)")
+            params.extend([phrase, phrase])
+    if country and country not in ("All countries", "", "All"):
+        if country == "Unassigned":
+            clauses.append("(country IS NULL OR country = '')")
+        else:
+            clauses.append("country = ?")
+            params.append(country)
+    if category and category not in ("All", "", "All categories", "Unclassified"):
+        if content_type == "movie" and category in MOVIE_GENRE_FILTERS:
+            like = "%" + category + "%"
+            clauses.append("(category LIKE ? OR genres_json LIKE ?)")
+            params.extend([like, '%"' + category + '"%'])
+        elif content_type == "series" and category in SERIES_GENRE_FILTERS:
+            clauses.append("(category = ? OR category LIKE ? OR genres_json LIKE ?)")
+            params.extend([category, "%" + category + "%", '%"' + category + '"%'])
+        else:
+            clauses.append("category = ?")
+            params.append(category)
+    if ids:
+        placeholders = ",".join("?" * len(ids))
+        clauses.append(f"id IN ({placeholders})")
+        params.extend(ids)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    total = db.execute(f"SELECT COUNT(*) FROM content{where}", params).fetchone()[0]
+    page_size = max(1, min(int(limit), 100))
+    page_offset = max(0, int(offset))
+    order_params = []
+    if sort == "recent" and content_type in ("movie", "series") and not radio_only and not live_tv_only:
+        order_sql = "CASE WHEN added_at IS NULL OR added_at = '' THEN 1 ELSE 0 END, added_at DESC, rowid DESC"
+    elif content_type in ("movie", "series") and not radio_only and not live_tv_only:
+        order_sql, order_params = vod_catalog_order_sql(content_type, query)
+    else:
+        order_sql = "content_type, country, title"
+    prefer = normalize_country(prefer_country) if prefer_country else ""
+    if prefer and prefer not in ("All countries", "All") and (live_tv_only or radio_only):
+        order_sql = "CASE WHEN country = ? THEN 0 WHEN country IS NULL OR country = '' THEN 2 ELSE 1 END, country, title"
+        order_params = [prefer]
+    if query and content_type in ("movie", "series") and not radio_only and not live_tv_only:
+        famous = famous_search.famous_titles(query, content_type)
+        raw_rows = db.execute(
+            f"SELECT * FROM content{where} ORDER BY {order_sql} LIMIT 400",
+            params + order_params,
+        ).fetchall()
+        scored = []
+        for row in raw_rows:
+            if providers.is_vod_junk_item({"title": row["title"], "category": row["category"]}):
+                continue
+            fame = famous_search.fame_score(row["title"], famous)
+            title = str(row["title"] or "").casefold()
+            q = query.casefold()
+            exact = 200 if title == q else 80 if title.startswith(q) else 0
+            scored.append((fame + exact, row))
+        scored.sort(key=lambda item: (-item[0], item[1]["title"]))
+        ranked = [row for score, row in scored if score > 0][:30]
+        total = len(ranked)
+        rows = ranked[page_offset:page_offset + min(page_size, 30)]
+        return total, rows
+    rows = db.execute(
+        f"SELECT * FROM content{where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+        params + order_params + [page_size, page_offset],
+    ).fetchall()
+    return total, rows
+
+
+def catalog_facets(db, section, admin=False):
+    content_type, radio_only, live_tv_only = catalog_view_filters(section)
+    clauses = []
+    params = []
+    if not admin:
+        clauses.append("enabled = 1")
+    if radio_only:
+        clauses.append("content_type = 'live'")
+        clauses.append(RADIO_MATCH_SQL)
+    elif live_tv_only:
+        clauses.append("content_type = 'live'")
+        clauses.append(LIVE_TV_EXCLUDE_RADIO_SQL)
+    elif content_type:
+        clauses.append("content_type = ?")
+        params.append(content_type)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    if content_type == "movie" and not radio_only and not live_tv_only:
+        categories = list(MOVIE_GENRE_FILTERS)
+    elif content_type == "series" and not radio_only and not live_tv_only:
+        categories = list(SERIES_GENRE_FILTERS)
+    else:
+        categories = [
+            row[0]
+            for row in db.execute(
+                f"SELECT DISTINCT category FROM content{where} ORDER BY category",
+                params,
+            )
+            if row[0]
+        ]
+    countries = []
+    if content_type == "live" or radio_only or live_tv_only:
+        raw_countries = [
+            row[0] or "Unassigned"
+            for row in db.execute(
+                f"SELECT DISTINCT country FROM content{where} ORDER BY country",
+                params,
+            )
+        ]
+        countries = []
+        seen = set()
+        for raw in raw_countries:
+            label = "Unassigned" if not raw or raw == "Unassigned" else normalize_country(raw)
+            if label not in seen:
+                seen.add(label)
+                countries.append(label)
+    return {"categories": categories, "countries": countries}
+
+
+def section_catalog_count(db, section):
+    content_type, radio_only, live_tv_only = catalog_view_filters(section)
+    total, _ = fetch_catalog_page(
+        db,
+        content_type=content_type,
+        offset=0,
+        limit=1,
+        radio_only=radio_only,
+        live_tv_only=live_tv_only,
+        admin=False,
+    )
+    return total
+
+
+def run_moviebox_catalog_sync():
+    if not MOVIEBOX_SYNC:
+        return
+    print("[moviebox-sync] starting background catalog harvest…", flush=True)
+    try:
+        admin_id = None
+        with connect_db() as db:
+            admin_id = system_admin_id(db)
+        result = sync_providers_into_db(admin_user_id=admin_id)
+        with connect_db() as db:
+            sync_state_set(db, "moviebox_sync_last_at", now_iso())
+            sync_state_set(db, "moviebox_sync_last_summary", json.dumps(result))
+            db.commit()
+        print("[moviebox-sync] done:", result, flush=True)
+    except Exception as error:
+        with connect_db() as db:
+            sync_state_set(db, "moviebox_sync_last_error", str(error))
+        print("[moviebox-sync] failed:", error, flush=True)
+
+
+def start_moviebox_sync_background():
+    if MOVIEBOX_SYNC and MOVIEBOX_SYNC_ON_START:
+        threading.Thread(target=run_moviebox_catalog_sync, name="moviebox-catalog-sync", daemon=True).start()
+
+
+def run_vod_bulk_catalog_sync():
+    with connect_db() as db:
+        if sync_state_get(db, "vod_bulk_sync_running", "0") == "1":
+            print("[vod-bulk-sync] already running, skipping.", flush=True)
+            return
+    print("[vod-bulk-sync] harvesting large movie/series catalogs…", flush=True)
+    try:
+        admin_id = None
+        imported = merged = 0
+
+        def ingest_batch(batch):
+            nonlocal imported, merged
+            if not batch:
+                return
+            with connect_db() as batch_db:
+                added, dupes = upsert_provider_records(batch_db, batch)
+                batch_db.commit()
+            imported += added
+            merged += dupes
+
+        with connect_db() as db:
+            sync_state_set(db, "vod_bulk_sync_running", "1")
+            admin_id = system_admin_id(db)
+            db.commit()
+        stats = vod_bulk.collect_all(on_batch=ingest_batch)
+        stats.update({"imported": imported, "merged": merged})
+        with connect_db() as db:
+            sync_state_set(db, "vod_bulk_sync_last_at", now_iso())
+            sync_state_set(db, "vod_bulk_sync_last_summary", json.dumps(stats))
+            if admin_id:
+                db.execute(
+                    "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (admin_id, "vod-bulk-sync", "VOD bulk sync", json.dumps(stats)[:900], now_iso()),
+                )
+            db.commit()
+        print("[vod-bulk-sync] done:", stats, flush=True)
+    except Exception as error:
+        with connect_db() as db:
+            sync_state_set(db, "vod_bulk_sync_last_error", str(error))
+            db.commit()
+        print("[vod-bulk-sync] failed:", error, flush=True)
+    finally:
+        with connect_db() as db:
+            sync_state_set(db, "vod_bulk_sync_running", "0")
+            db.commit()
+
+
+def vod_metadata_counts(db):
+    retry_before = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat(timespec="seconds")
+    eligible = f"""content_type IN ('movie', 'series')
+        AND enabled = 1
+        AND LOWER(COALESCE(category, '')) != 'archive'
+        AND {PLAYABLE_VOD_SOURCE_SQL}"""
+    pending = db.execute(
+        f"""SELECT COUNT(*) FROM content
+            WHERE {eligible} AND tmdb_id IS NULL
+              AND (metadata_checked_at IS NULL OR metadata_checked_at < ?)
+              AND metadata_status != 'rejected'""",
+        (retry_before,),
+    ).fetchone()[0]
+    verified = db.execute(
+        f"""SELECT COUNT(*) FROM content
+            WHERE {eligible} AND tmdb_id IS NOT NULL""",
+    ).fetchone()[0]
+    return {"pending": pending, "verified": verified}
+
+
+def run_vod_metadata_sync():
+    processed = matched = unmatched = rejected = 0
+    try:
+        if not movie_recommendations._api_key():
+            raise ValueError("Set OVARA_TMDB_API_KEY in the server .env file before classifying titles.")
+        retry_before = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat(timespec="seconds")
+        with connect_db() as db:
+            rows = db.execute(
+                f"""SELECT id, title, content_type, release_year, category
+                    FROM content
+                    WHERE content_type IN ('movie', 'series')
+                      AND enabled = 1
+                      AND LOWER(COALESCE(category, '')) != 'archive'
+                      AND tmdb_id IS NULL
+                      AND (metadata_checked_at IS NULL OR metadata_checked_at < ?)
+                      AND metadata_status != 'rejected'
+                      AND {PLAYABLE_VOD_SOURCE_SQL}
+                    ORDER BY release_year DESC, title COLLATE NOCASE
+                    LIMIT 500""",
+                (retry_before,),
+            ).fetchall()
+            checked_at = now_iso()
+            for row in rows:
+                processed += 1
+                if providers.is_vod_junk_item({"title": row["title"], "category": row["category"]}):
+                    db.execute(
+                        """UPDATE content SET metadata_status = 'rejected', metadata_source = 'local-filter',
+                           metadata_checked_at = ? WHERE id = ?""",
+                        (checked_at, row["id"]),
+                    )
+                    rejected += 1
+                    continue
+                metadata = catalog_metadata.lookup(
+                    row["title"],
+                    row["release_year"],
+                    row["content_type"],
+                    movie_recommendations._tmdb_get,
+                )
+                time.sleep(0.25)
+                if metadata is None:
+                    db.execute(
+                        """UPDATE content SET metadata_status = 'unmatched', metadata_source = 'tmdb',
+                           metadata_checked_at = ? WHERE id = ?""",
+                        (checked_at, row["id"]),
+                    )
+                    unmatched += 1
+                    continue
+                tags = metadata["genre_tags"]
+                genre = tags[0] if tags else row["category"]
+                db.execute(
+                    """UPDATE content SET
+                       tmdb_id = ?, genres_json = ?, metadata_source = 'tmdb',
+                       metadata_status = 'verified', metadata_checked_at = ?, metadata_match_score = ?,
+                       category = ?, release_year = CASE WHEN ? > 0 THEN ? ELSE release_year END,
+                       tmdb_rating = ?, rating_votes = ?, popularity = ?,
+                       description = COALESCE(NULLIF(description, ''), ?),
+                       poster_url = COALESCE(NULLIF(poster_url, ''), ?)
+                       WHERE id = ?""",
+                    (
+                        metadata["tmdb_id"],
+                        json.dumps(tags),
+                        checked_at,
+                        metadata["match_score"],
+                        genre,
+                        metadata["release_year"],
+                        metadata["release_year"],
+                        metadata["tmdb_rating"],
+                        metadata["rating_votes"],
+                        metadata["popularity"],
+                        metadata["overview"],
+                        metadata["poster_url"],
+                        row["id"],
+                    ),
+                )
+                matched += 1
+                if processed % 10 == 0:
+                    db.commit()
+            db.commit()
+        summary = {
+            "checked": processed,
+            "matched": matched,
+            "unmatched": unmatched,
+            "rejected": rejected,
+            "batch_size": 500,
+        }
+        with connect_db() as db:
+            sync_state_set(db, "vod_metadata_sync_last_at", now_iso())
+            sync_state_set(db, "vod_metadata_sync_last_summary", json.dumps(summary))
+            sync_state_set(db, "vod_metadata_sync_last_error", "")
+            db.commit()
+        print("[vod-metadata-sync] done:", summary, flush=True)
+    except Exception as error:
+        with connect_db() as db:
+            sync_state_set(db, "vod_metadata_sync_last_error", str(error))
+            db.commit()
+        print("[vod-metadata-sync] failed:", error, flush=True)
+    finally:
+        try:
+            with connect_db() as db:
+                sync_state_set(db, "vod_metadata_sync_running", "0")
+                db.commit()
+        finally:
+            VOD_METADATA_SYNC_LOCK.release()
+
+
+def _warm_omdb_shelves():
+    try:
+        omdb_browse.browse_shelves("movie", limit=14)
+        omdb_browse.browse_shelves("series", limit=14)
+        featured_omdb_items("movie")
+        featured_omdb_items("series")
+    except Exception as error:
+        print("[omdb] shelf warm failed:", error, flush=True)
+
+
+_FEATURED_CACHE = {}
+_FEATURED_LOCK = threading.Lock()
+
+
+def _title_variants(title):
+    raw = str(title or "").strip()
+    variants = []
+    for candidate in (
+        raw,
+        raw.split(":")[0].strip(),
+        re.sub(r"\s+part\s+(?:three|3|ii|2|two)\b", "", raw, flags=re.I).strip(),
+    ):
+        if candidate and candidate.casefold() not in {item.casefold() for item in variants}:
+            variants.append(candidate)
+    return variants
+
+
+def archive_search_streams(title, limit=3):
+    cleaned = re.sub(r"\s*\(\d{4}\)\s*$", "", str(title or "")).strip()
+    if len(cleaned) < 3:
+        return []
+    query = urllib.parse.urlencode({
+        "q": f'title:({cleaned}) AND mediatype:(movies)',
+        "fl[]": "identifier",
+        "rows": str(limit),
+        "output": "json",
+    })
+    url = "https://archive.org/advancedsearch.php?" + query
+    request = urllib.request.Request(url, headers={"User-Agent": "OvaraPlus/1.0", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            payload = json.loads(response.read(1024 * 1024).decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError):
+        return []
+    docs = ((payload.get("response") or {}).get("docs")) or []
+    collected = []
+    for doc in docs[:limit]:
+        identifier = str(doc.get("identifier") or "")
+        if not identifier:
+            continue
+        try:
+            collected.extend(providers.resolve_archive(identifier))
+        except Exception:
+            continue
+    return collected
+
+
+def streams_for_title(title, year=""):
+    collected = []
+    seen = set()
+    last_error = None
+    for variant in _title_variants(title):
+        try:
+            servers = providers.resolve_via_moviebox_search(variant, year=str(year or "")[:4])
+        except Exception as error:
+            last_error = error
+            servers = []
+        for server in servers or []:
+            url = str(server.get("source_url") or server.get("url") or "")
+            if url and url not in seen:
+                seen.add(url)
+                collected.append(server)
+        if len(collected) >= 8:
+            break
+    try:
+        for server in archive_search_streams(title):
+            url = str(server.get("source_url") or "")
+            if url and url not in seen:
+                seen.add(url)
+                collected.append(server)
+    except Exception as error:
+        last_error = last_error or error
+    if collected:
+        return collected[:16]
+    if last_error:
+        raise last_error
+    raise ValueError("No playable stream was found for this title.")
+
+
+def featured_omdb_items(kind):
+    """Home-page titles that currently resolve to at least one stream."""
+    kind = "series" if kind == "series" else "movie"
+    now = time.time()
+    cached = _FEATURED_CACHE.get(kind)
+    if cached and cached.get("items") and now - cached["ts"] < 1800:
+        return cached["items"]
+    with _FEATURED_LOCK:
+        cached = _FEATURED_CACHE.get(kind)
+        if cached and cached.get("items") and time.time() - cached["ts"] < 1800:
+            return cached["items"]
+        raw = omdb_browse.catalog_items(kind)
+        kept = []
+
+        def playable(item):
+            try:
+                streams_for_title(item.get("title"), item.get("category") or "")
+            except Exception:
+                return None
+            return item
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for item in pool.map(playable, raw):
+                if item:
+                    kept.append(item)
+        if kept:
+            _FEATURED_CACHE[kind] = {"ts": time.time(), "items": kept}
+            print(f"[omdb] playable {kind}: {len(kept)}/{len(raw)}", flush=True)
+        return kept or raw
+
+
+def start_vod_bulk_sync_background():
+    if VOD_BULK_SYNC_ON_START or VOD_BULK_SYNC_ON_DEPLOY:
+        threading.Thread(target=run_vod_bulk_catalog_sync, name="vod-bulk-sync", daemon=True).start()
+
+
+def sync_radio_browser_into_db(db, admin_user_id=None):
+    normalized, skipped = radio_browser.normalized_records()
+    m3u_rows = m3u_radio.collect_github_radio_m3u(_fetch_playlist_text, parse_iptv_org_playlist)
+    if m3u_rows:
+        normalized = list(normalized or []) + m3u_rows
+    if not normalized:
+        return {"imported": 0, "duplicates": 0, "repaired": 0, "total": section_catalog_count(db, "radio"), "skipped": skipped}
+    imported, duplicates, total, repaired = merge_playlist_catalog(db, normalized, 0)
     if admin_user_id and normalized:
         db.execute(
             "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
             (
                 admin_user_id,
                 normalized[0][0],
-                "IPTV-org playlist sync",
-                f"Imported {imported} channels; repaired {repaired} empty streams; skipped {playlist_duplicates} duplicates",
+                "Radio Browser sync",
+                f"Imported {imported} stations; skipped {duplicates} duplicates; parse_skipped {skipped}; radio tab {section_catalog_count(db, 'radio')}",
                 now_iso(),
             ),
         )
-    return {"imported": imported, "duplicates": playlist_duplicates, "repaired": repaired, "total": total}
+    return {
+        "imported": imported,
+        "duplicates": duplicates,
+        "repaired": repaired,
+        "total": total,
+        "radio_count": section_catalog_count(db, "radio"),
+        "skipped": skipped,
+    }
+
+
+def run_radio_browser_catalog_sync():
+    print("[radio-sync] fetching stations from Radio Browser API…", flush=True)
+    with connect_db() as db:
+        sync_state_set(db, "radio_sync_running", "1")
+        db.commit()
+    try:
+        admin_id = None
+        with connect_db() as db:
+            admin_id = system_admin_id(db)
+        with connect_db() as db:
+            result = sync_radio_browser_into_db(db, admin_id)
+            db.commit()
+        with connect_db() as db:
+            sync_state_set(db, "radio_sync_last_at", now_iso())
+            sync_state_set(db, "radio_sync_last_summary", json.dumps(result))
+            db.commit()
+        print("[radio-sync] done:", result, flush=True)
+    except Exception as error:
+        with connect_db() as db:
+            sync_state_set(db, "radio_sync_last_error", str(error))
+            db.commit()
+        print("[radio-sync] failed:", error, flush=True)
+    finally:
+        with connect_db() as db:
+            sync_state_set(db, "radio_sync_running", "0")
+            db.commit()
+
+
+def start_radio_browser_sync_background():
+    if RADIO_BROWSER_SYNC_ON_START:
+        threading.Thread(target=run_radio_browser_catalog_sync, name="radio-browser-sync", daemon=True).start()
+
+
+def sync_iptv_org_into_db(db, admin_user_id=None):
+    normalized, playlist_duplicates = iptv_org_catalog()
+    live_rows = [row for row in normalized if not str(row[0]).startswith("radio-")]
+    radio_rows = [row for row in normalized if str(row[0]).startswith("radio-")]
+    imported, playlist_duplicates, total, repaired = merge_playlist_catalog(db, live_rows, playlist_duplicates)
+    radio_stats = None
+    if radio_rows:
+        r_imported, r_dupes, _, r_repaired = merge_playlist_catalog(db, radio_rows, 0)
+        radio_stats = {"imported": r_imported, "duplicates": r_dupes, "repaired": r_repaired}
+    if admin_user_id and normalized:
+        detail = f"Imported {imported} live; repaired {repaired}; skipped {playlist_duplicates} duplicates"
+        if radio_stats:
+            detail += f"; radio +{radio_stats['imported']} merged {radio_stats['repaired']}"
+        db.execute(
+            "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                admin_user_id,
+                normalized[0][0],
+                "IPTV playlist sync",
+                detail,
+                now_iso(),
+            ),
+        )
+    result = {"imported": imported, "duplicates": playlist_duplicates, "repaired": repaired, "total": total}
+    if radio_stats:
+        result["radio"] = radio_stats
+    return result
 
 
 def run_deploy_catalog_sync():
@@ -1326,6 +2895,18 @@ def run_deploy_catalog_sync():
                     summary["movies_series"].append({"source": label, **result})
                 except Exception as error:
                     summary["movies_series"].append({"source": label, "error": str(error)})
+            if MOVIEBOX_SYNC:
+                summary["moviebox"] = None
+                try:
+                    summary["moviebox"] = sync_providers_into_db(db, admin_id)
+                except Exception as error:
+                    summary["moviebox"] = {"error": str(error)}
+            if RADIO_BROWSER_SYNC_ON_DEPLOY:
+                try:
+                    summary["radio"] = sync_radio_browser_into_db(db, admin_id)
+                except Exception as error:
+                    summary["radio"] = {"error": str(error)}
+            summary["vod_bulk"] = {"started_in_background": VOD_BULK_SYNC_ON_DEPLOY}
             type_counts = {
                 row["content_type"]: row["count"]
                 for row in db.execute(
@@ -1333,6 +2914,9 @@ def run_deploy_catalog_sync():
                 )
             }
             summary["content_counts"] = {kind: type_counts.get(kind, 0) for kind in ("live", "movie", "series")}
+            summary["server_names_normalized"] = normalize_all_server_names(db)
+            summary["countries_normalized"] = normalize_stored_countries(db)
+            summary["radio_live_repaired"] = repair_radio_live_separation(db)
             summary["finished_at"] = now_iso()
             sync_state_set(db, "deploy_sync_running", "0")
             sync_state_set(db, "deploy_sync_last_at", summary["finished_at"])
@@ -1366,6 +2950,8 @@ def authorize_deploy_hook(handler):
 
 
 def resolve_drama_channel(channel_id):
+    if not DRAMA_MODE or not DRAMA_AES_KEY:
+        raise ValueError("Drama Live resolver is disabled.")
     live_url, redirect_url = drama_settings()
     payload = drama_post(live_url + "glasbi", drama_base_payload({"id": channel_id}))
     if payload.get("result") != 0:
@@ -1496,6 +3082,19 @@ def is_progressive_video_url(url):
     return Path(urlparse(url).path.lower()).suffix in {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".ts", ".ogv"}
 
 
+def is_audio_stream_url(url):
+    return Path(urlparse(url).path.lower()).suffix in {".mp3", ".aac", ".oga", ".ogg", ".opus", ".wav", ".flac"}
+
+
+def is_direct_media_url(url):
+    return bool(url) and (
+        is_dash_url(url)
+        or is_hls_url(url)
+        or is_progressive_video_url(url)
+        or is_audio_stream_url(url)
+    )
+
+
 def register_hls_server(name, url, headers):
     token = secrets.token_urlsafe(24)
     MEDIA_SOURCES[token] = {"url": url, "headers": headers, "type": "hls"}
@@ -1552,14 +3151,10 @@ def server_playback_headers(server):
     return headers
 
 
-def is_direct_media_url(url):
-    return bool(url) and (is_dash_url(url) or is_hls_url(url) or is_progressive_video_url(url))
-
-
 def register_playback_server(name, url, headers):
     if is_dash_url(url):
         return register_dash_server(name, url, headers)
-    if is_progressive_video_url(url):
+    if is_progressive_video_url(url) or is_audio_stream_url(url):
         return register_direct_server(name, url, headers)
     return register_hls_server(name, url, headers)
 
@@ -1580,9 +3175,20 @@ def resolve_saved_playback_servers(saved_servers):
             or parsed_url.password
         ):
             continue
-        name = str(server.get("name") or f"Stream {index + 1}")[:60]
+        name = f"Server {index + 1}"
         servers.append(register_playback_server(name, source_url, server_playback_headers(server)))
-    return servers
+    return renumber_playback_servers(servers)
+
+
+def renumber_playback_servers(servers):
+    numbered = []
+    for index, server in enumerate(servers or [], start=1):
+        if not isinstance(server, dict):
+            continue
+        row = dict(server)
+        row["name"] = f"Server {index}"
+        numbered.append(row)
+    return numbered
 
 
 def media_segment_path(token, target):
@@ -1773,6 +3379,71 @@ def user_view(row):
     return {"id": row["id"], "email": row["email"], "role": row["role"]}
 
 
+def client_ip(handler):
+    forwarded = str(handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    if forwarded:
+        return forwarded[:80]
+    return str((handler.client_address or ("",))[0])[:80]
+
+
+def new_pairing_code():
+    return secrets.token_hex(3).upper()
+
+
+def subscription_remaining(row):
+    if not row:
+        return {"active": False, "seconds_left": 0, "expired": True}
+    try:
+        end = datetime.fromisoformat(str(row["expires_at"]))
+    except ValueError:
+        return {"active": False, "seconds_left": 0, "expired": True}
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    seconds = int((end - datetime.now(timezone.utc)).total_seconds())
+    active = str(row["status"]) == "active" and seconds > 0
+    return {
+        "active": active,
+        "expired": not active,
+        "seconds_left": max(0, seconds),
+        "expires_at": row["expires_at"],
+        "plan_key": row["plan_key"],
+        "pairing_code": row["pairing_code"] if "pairing_code" in row.keys() else "",
+        "seats": int(row["seats"] or PLANS.get(row["plan_key"], {}).get("seats", 4)) if "seats" in row.keys() else PLANS.get(row["plan_key"], {}).get("seats", 4),
+    }
+
+
+def claim_device_user(db, fingerprint, ip, label=""):
+    fingerprint = str(fingerprint or "").strip()[:400]
+    if len(fingerprint) < 8:
+        raise ValueError("Device fingerprint is missing.")
+    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+    device = db.execute("SELECT * FROM devices WHERE fingerprint_hash = ?", (digest,)).fetchone()
+    now = now_iso()
+    if device:
+        db.execute(
+            "UPDATE devices SET ip = ?, last_seen = ?, label = CASE WHEN ? != '' THEN ? ELSE label END WHERE id = ?",
+            (ip[:80], now, label, label[:80], device["id"]),
+        )
+        user = db.execute("SELECT id, email, role FROM users WHERE id = ?", (device["user_id"],)).fetchone()
+        return user_view(user)
+    email = f"device-{digest[:12]}@ovara.device"
+    username = f"dev_{digest[:10]}"
+    try:
+        cursor = db.execute(
+            "INSERT INTO users (email, username, password_hash, role, created_at) VALUES (?, ?, ?, 'subscriber', ?)",
+            (email, username, password_hash(secrets.token_urlsafe(24)), now),
+        )
+        user_id = cursor.lastrowid
+    except sqlite3.IntegrityError:
+        user = db.execute("SELECT id, email, role FROM users WHERE email = ?", (email,)).fetchone()
+        user_id = user["id"]
+    db.execute(
+        "INSERT INTO devices (user_id, fingerprint_hash, ip, label, last_seen, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (user_id, digest, ip[:80], (label or "This device")[:80], now, now),
+    )
+    return user_view(db.execute("SELECT id, email, role FROM users WHERE id = ?", (user_id,)).fetchone())
+
+
 class OvaraHandler(BaseHTTPRequestHandler):
     server_version = "OvaraPrototype/0.1"
 
@@ -1836,6 +3507,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
             raise ValueError("Request is too large")
         return json.loads(self.rfile.read(length) or b"{}")
 
+    def read_raw_body(self, max_bytes=65536):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > max_bytes:
+            raise ValueError("Request is too large")
+        return self.rfile.read(length)
+
     def current_user(self):
         cookie = self.headers.get("Cookie", "")
         token = next((part.strip().split("=", 1)[1] for part in cookie.split(";") if part.strip().startswith("ovara_session=")), None)
@@ -1895,8 +3572,26 @@ class OvaraHandler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         self.end_headers()
 
+    @staticmethod
+    def _api_path_and_query(handler_path):
+        parsed_url = urlparse(handler_path)
+        path = unquote(parsed_url.path)
+        if len(path) > 1 and path.endswith("/"):
+            path = path[:-1]
+        query = urllib.parse.parse_qs(parsed_url.query)
+        if path == "/api/radio/catalog":
+            path = "/api/catalog"
+            query.setdefault("view", ["radio"])
+        elif path == "/api/radio/facets":
+            path = "/api/catalog/facets"
+            query.setdefault("view", ["radio"])
+        elif path == "/api/radio":
+            path = "/api/catalog"
+            query.setdefault("view", ["radio"])
+        return path, query
+
     def do_GET(self):
-        path = unquote(urlparse(self.path).path)
+        path, catalog_query = self._api_path_and_query(self.path)
         if path == "/api/health":
             return self.send_json(200, {"status": "ok", "prototype": True})
         if path.startswith("/api/artwork/"):
@@ -1986,21 +3681,380 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "Video-only mode cannot select a separate track."})
                     return self.serve_media_transcode(token, source, video_only, track)
         
+        if path == "/api/catalog/facets":
+            view = (catalog_query.get("view") or catalog_query.get("type") or ["live"])[0]
+            user = self.current_user()
+            is_admin = bool(user and user["role"] == "admin")
+            with connect_db() as db:
+                facets = catalog_facets(db, view, admin=is_admin)
+            return self.send_json(200, {"view": view, **facets})
+        if path in ("/api/recommendations/movies", "/api/recommendations/series"):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            title = (query.get("q") or query.get("title") or [""])[0].strip()
+            limit = int((query.get("limit") or ["12"])[0])
+            page = int((query.get("page") or ["1"])[0])
+            genre = (query.get("genre") or [""])[0].strip()
+            kind = "series" if path.endswith("/series") else "movie"
+            payload = None
+            if not title:
+                try:
+                    payload = movie_recommendations.browse_shelves(
+                        kind, limit=max(4, min(limit, 40)), page=page, genre=genre,
+                    )
+                except Exception as error:
+                    page_size = max(4, min(limit, 40))
+
+                    def shelf_cards(rows):
+                        cards = []
+                        for row in rows:
+                            title = str(row["title"] or "")
+                            year_match = re.search(r"\b(?:19|20)\d{2}\b", title)
+                            cards.append({
+                                "content_id": row["id"],
+                                "title": title,
+                                "year": row["release_year"] or (year_match.group(0) if year_match else ""),
+                                "imdb_rating": row["imdb_rating"],
+                                "vote_average": row["tmdb_rating"],
+                                "rating_votes": row["rating_votes"],
+                                "popularity": row["popularity"],
+                                "overview": str(row["description"] or "")[:400],
+                                "poster_url": row["poster_url"] or "",
+                                "search_query": title,
+                            })
+                        return cards
+
+                    with connect_db() as db:
+                        _new_total, new_rows = fetch_catalog_page(
+                            db, content_type=kind, offset=(page - 1) * page_size, limit=page_size,
+                            category=genre,
+                        )
+                        _trend_total, trend_rows = fetch_catalog_page(
+                            db, content_type=kind, offset=page * page_size, limit=page_size,
+                            category=genre,
+                        )
+                    current_year = datetime.now().year
+                    payload = {
+                        "source": "catalog",
+                        "items": shelf_cards(new_rows),
+                        "rows": [
+                            {"id": "new", "title": "New", "year": current_year, "items": shelf_cards(new_rows)},
+                            {"id": "trending", "title": "Trending", "year": current_year - 1, "items": shelf_cards(trend_rows)},
+                        ],
+                        "note": (
+                            "TMDB is unavailable; showing matching local titles sorted by release year and available ratings. "
+                            + str(error)[:180]
+                        ),
+                    }
+            if title or not (payload or {}).get("items"):
+                tmdb_error = ""
+                tmdb_payload = None
+                try:
+                    if title and kind == "movie":
+                        tmdb_payload = movie_recommendations.similar_movies(title, limit=limit)
+                    elif kind == "movie" and not genre:
+                        tmdb_payload = movie_recommendations.movie_recommendations(limit=limit)
+                except Exception as error:
+                    tmdb_error = str(error)
+                    tmdb_payload = None
+                if tmdb_payload and tmdb_payload.get("items"):
+                    payload = tmdb_payload
+                else:
+                    with connect_db() as db:
+                        if genre and not title:
+                            _total, local_rows = fetch_catalog_page(
+                                db, content_type=kind, offset=0, limit=limit, category=genre,
+                            )
+                            payload = {
+                                "source": "catalog",
+                                "items": [
+                                    catalog_item_from_row(row, False) | {
+                                        "content_id": row["id"],
+                                        "year": row["release_year"],
+                                        "vote_average": row["tmdb_rating"],
+                                        "search_query": row["title"],
+                                    }
+                                    for row in local_rows
+                                ],
+                                "rows": [],
+                            }
+                        else:
+                            payload = catalog_movie_picks(db, limit, title) if kind == "movie" else catalog_series_picks(db, limit, title)
+                    if tmdb_error:
+                        payload["tmdb_note"] = tmdb_error[:180]
+            if not title and payload is not None:
+                page_size = max(4, min(limit, 40))
+                with connect_db() as db:
+                    _recent_total, recent_rows = fetch_catalog_page(
+                        db,
+                        content_type=kind,
+                        offset=(page - 1) * page_size,
+                        limit=page_size,
+                        category=genre,
+                        sort="recent",
+                    )
+                recent_items = [
+                    catalog_item_from_row(row, False) | {
+                        "content_id": row["id"],
+                        "year": row["release_year"],
+                        "vote_average": row["tmdb_rating"],
+                        "search_query": row["title"],
+                    }
+                    for row in recent_rows
+                ]
+                payload["rows"] = [
+                    row for row in (payload.get("rows") or []) if row.get("id") != "recent"
+                ]
+                if recent_items:
+                    payload["rows"].append({
+                        "id": "recent",
+                        "title": "Recently Added",
+                        "sort": "Newest additions to Ovara+",
+                        "items": recent_items,
+                    })
+            if payload and payload.get("items"):
+                with connect_db() as db:
+                    attach_catalog_ids(db, payload.get("items") or [], kind)
+                    for row in payload.get("rows") or []:
+                        attach_catalog_ids(db, row.get("items") or [], kind)
+                    if isinstance(payload.get("hero"), dict):
+                        attach_catalog_ids(db, [payload["hero"]], kind)
+            return self.send_json(200, payload or {"items": [], "rows": []})
+        if path == "/api/catalog":
+            user = self.current_user()
+            view = (catalog_query.get("view") or catalog_query.get("type") or ["live"])[0]
+            offset = int((catalog_query.get("offset") or ["0"])[0])
+            limit = int((catalog_query.get("limit") or ["30"])[0])
+            search = (catalog_query.get("q") or catalog_query.get("search") or [""])[0].strip()
+            country = normalize_country((catalog_query.get("country") or [""])[0].strip())
+            category = (catalog_query.get("category") or [""])[0].strip()
+            prefer_country = normalize_country((catalog_query.get("prefer_country") or [""])[0].strip())
+            content_type, radio_only, live_tv_only = catalog_view_filters(view)
+            is_admin = bool(user and user["role"] == "admin")
+            active = is_admin
+            if not active and user:
+                with connect_db() as db:
+                    subscription = db.execute(
+                        "SELECT expires_at, status FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1",
+                        (user["id"],),
+                    ).fetchone()
+                    active = bool(
+                        subscription and subscription["status"] == "active" and subscription["expires_at"] > now_iso()
+                    )
+            with connect_db() as db:
+                total, rows = fetch_catalog_page(
+                    db,
+                    content_type=content_type,
+                    offset=offset,
+                    limit=limit,
+                    query=search,
+                    country=country,
+                    category=category,
+                    prefer_country=prefer_country or country,
+                    admin=is_admin,
+                    radio_only=radio_only,
+                    live_tv_only=live_tv_only,
+                )
+                items = [catalog_item_from_row(row, active) for row in rows]
+                leak = 0
+                if live_tv_only:
+                    for row in rows:
+                        rid = str(row["id"] or "")
+                        cat = str(row["category"] or "")
+                        if rid.startswith("radio-") or cat.casefold().startswith("radio") or "radio" in cat.casefold():
+                            leak += 1
+                _agent_debug_log(
+                    "app.py:GET /api/catalog",
+                    "catalog page",
+                    {
+                        "view": view,
+                        "q": search,
+                        "country": country,
+                        "prefer_country": prefer_country,
+                        "total": total,
+                        "returned": len(items),
+                        "live_tv_only": live_tv_only,
+                        "radio_only": radio_only,
+                        "radio_leak_in_live": leak,
+                        "sample_titles": [dict(row)["title"] for row in rows[:3]],
+                    },
+                    "B",
+                )
+            return self.send_json(200, {"items": items, "total": total, "offset": offset, "limit": limit})
+        if path == "/api/i18n":
+            lang = (catalog_query.get("lang") or [self.headers.get("Accept-Language") or "en"])[0]
+            return self.send_json(200, ui_i18n.pack(lang))
+        if path == "/api/pricing":
+            country = (catalog_query.get("country") or [detect_client_country(self) or "US"])[0]
+            return self.send_json(200, pricing.plan_prices(country))
+        if path in ("/api/pricing/all", "/api/pricing/countries"):
+            return self.send_json(200, {"plans": pricing.all_country_prices()})
+        if path.startswith("/api/content/") and path.endswith("/about"):
+            user = self.require_user()
+            if not user:
+                return
+            content_id = unquote(path[len("/api/content/"): -len("/about")]).strip("/")
+            with connect_db() as db:
+                row = db.execute(
+                    """SELECT id, title, description, content_type, release_year, imdb_rating
+                       FROM content WHERE id = ? AND enabled = 1""",
+                    (content_id,),
+                ).fetchone()
+            if not row or row["content_type"] not in ("movie", "series"):
+                return self.send_json(404, {"error": "Title not found."})
+            title = re.sub(r"\s*\(\d{4}\)\s*$", "", str(row["title"] or "")).strip()
+            year_match = re.search(r"\((\d{4})\)\s*$", str(row["title"] or ""))
+            year = row["release_year"] or (year_match.group(1) if year_match else "")
+            try:
+                info = omdb_browse.about_title(title, year)
+            except Exception:
+                info = {"imdb": None, "plot": ""}
+            plot = info.get("plot") or str(row["description"] or "")
+            imdb_rating = _metadata_score(info.get("imdb"), 10)
+            if imdb_rating is not None:
+                with connect_db() as db:
+                    db.execute(
+                        "UPDATE content SET imdb_rating = ? WHERE id = ? AND imdb_rating IS NULL",
+                        (imdb_rating, content_id),
+                    )
+            return self.send_json(200, {
+                "imdb": info.get("imdb") or (str(row["imdb_rating"]) if row["imdb_rating"] is not None else None),
+                "plot": plot[:800],
+            })
+        if path.startswith("/api/content/") and path.endswith("/episodes"):
+            user = self.require_user()
+            if not user:
+                return
+            content_id = unquote(path[len("/api/content/"): -len("/episodes")]).strip("/")
+            with connect_db() as db:
+                row = db.execute(
+                    "SELECT id, title, servers_json, content_type FROM content WHERE id = ? AND enabled = 1",
+                    (content_id,),
+                ).fetchone()
+            if not row or row["content_type"] != "series":
+                return self.send_json(404, {"error": "Series not found."})
+            try:
+                saved = json.loads(row["servers_json"] or "[]")
+            except json.JSONDecodeError:
+                saved = []
+            show_id = ""
+            for server in saved:
+                if isinstance(server, dict) and str(server.get("provider") or "").lower() == "tvmaze":
+                    show_id = str(server.get("ref") or "")
+                    break
+            if not show_id and str(row["id"]).startswith("vod-tvmaze-"):
+                show_id = row["id"].replace("vod-tvmaze-", "", 1)
+            if not show_id:
+                show_id = fetch_tvmaze_show_id(row["title"])
+            if not show_id:
+                seasons = {}
+                for server in saved:
+                    if not isinstance(server, dict):
+                        continue
+                    s = int(server.get("se") or 1)
+                    e = int(server.get("ep") or 1)
+                    seasons.setdefault(s, []).append({"season": s, "episode": e, "title": f"S{s:02d}E{e:02d}"})
+                flat = [ep for eps in seasons.values() for ep in eps]
+                return self.send_json(200, {"episodes": flat or [{"season": 1, "episode": 1, "title": row["title"]}]})
+            try:
+                episodes = fetch_tvmaze_episodes(show_id)
+            except ValueError as error:
+                return self.send_json(502, {"error": str(error)})
+            if not episodes:
+                episodes = [{"season": 1, "episode": 1, "title": row["title"]}]
+            return self.send_json(200, {"episodes": episodes})
+        if path.startswith("/api/content/") and not path.endswith("/play"):
+            user = self.current_user()
+            content_id = unquote(path[len("/api/content/"):]).strip("/")
+            if not content_id:
+                return self.send_json(400, {"error": "Content ID is required."})
+            is_admin = bool(user and user["role"] == "admin")
+            active = is_admin
+            if not active and user:
+                with connect_db() as db:
+                    subscription = db.execute(
+                        "SELECT expires_at, status FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1",
+                        (user["id"],),
+                    ).fetchone()
+                    active = bool(
+                        subscription and subscription["status"] == "active" and subscription["expires_at"] > now_iso()
+                    )
+            with connect_db() as db:
+                row = db.execute("SELECT * FROM content WHERE id = ?", (content_id,)).fetchone()
+                has_playable_vod_source = bool(
+                    row
+                    and row["content_type"] in ("movie", "series")
+                    and db.execute(
+                        f"SELECT {PLAYABLE_VOD_SOURCE_SQL} FROM content WHERE id = ?",
+                        (content_id,),
+                    ).fetchone()[0]
+                )
+            if not row or (not is_admin and not row["enabled"]):
+                return self.send_json(404, {"error": "Title not found."})
+            if not is_admin and row["content_type"] in ("movie", "series") and (
+                not row["tmdb_id"] or not has_playable_vod_source
+            ):
+                return self.send_json(404, {"error": "Title not found."})
+            return self.send_json(200, catalog_item_from_row(row, active))
         if path == "/api/bootstrap":
             user = self.current_user()
             with connect_db() as db:
                 is_admin = bool(user and user["role"] == "admin")
+                paginated = vod_catalog_size(db) > VOD_PAGINATION_THRESHOLD
                 content_query = "SELECT * FROM content"
+                content_params = []
                 if not is_admin:
                     content_query += " WHERE enabled = 1"
-                content = db.execute(content_query + " ORDER BY content_type, country, title").fetchall()
-                content_counts = {kind: 0 for kind in ("live", "movie", "series")}
+                if paginated:
+                    connector = " AND " if "WHERE" in content_query else " WHERE "
+                    content_query += connector + "content_type = 'live'"
+                elif not is_admin:
+                    content_query += f""" AND (
+                        content_type NOT IN ('movie', 'series')
+                        OR (
+                            tmdb_id IS NOT NULL
+                            AND {PLAYABLE_VOD_SOURCE_SQL}
+                            AND LOWER(COALESCE(category, '')) != 'archive'
+                            AND release_year >= 2000
+                            AND release_year <= ?
+                            AND rating_votes >= 500
+                            AND MAX(COALESCE(tmdb_rating, 0), COALESCE(imdb_rating, 0)) >= 6
+                        )
+                    )"""
+                    content_params.append(datetime.now().year + 1)
+                content = db.execute(
+                    content_query + " ORDER BY content_type, country, title",
+                    content_params,
+                ).fetchall()
+                content_counts = {kind: 0 for kind in ("live", "movie", "series", "radio")}
                 for count_row in db.execute(
                     "SELECT content_type, COUNT(*) AS count FROM content WHERE enabled = 1 GROUP BY content_type"
                 ):
-                    if count_row["content_type"] in content_counts:
+                    if is_admin and count_row["content_type"] in content_counts:
                         content_counts[count_row["content_type"]] = count_row["count"]
-                content_counts["total"] = sum(content_counts.values())
+                    elif count_row["content_type"] == "live":
+                        content_counts["live"] = count_row["count"]
+                if not is_admin:
+                    for kind in ("movie", "series"):
+                        content_counts[kind] = db.execute(
+                            f"""SELECT COUNT(*) FROM content
+                                WHERE enabled = 1 AND content_type = ?
+                                  AND tmdb_id IS NOT NULL
+                                  AND {PLAYABLE_VOD_SOURCE_SQL}
+                                  AND LOWER(COALESCE(category, '')) != 'archive'
+                                  AND release_year >= 2000
+                                  AND release_year <= ?
+                                  AND rating_votes >= 500
+                                  AND MAX(COALESCE(tmdb_rating, 0), COALESCE(imdb_rating, 0)) >= 6""",
+                            (kind, datetime.now().year + 1),
+                        ).fetchone()[0]
+                content_counts["radio"] = section_catalog_count(db, "radio")
+                content_counts["live"] = section_catalog_count(db, "live")
+                content_counts["total"] = (
+                    content_counts["live"]
+                    + content_counts["movie"]
+                    + content_counts["series"]
+                    + content_counts["radio"]
+                )
                 active = False
                 if is_admin:
                     active = True
@@ -2012,10 +4066,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     active = bool(subscription and subscription["status"] == "active" and subscription["expires_at"] > now_iso())
                 catalog = []
                 for row in content:
-                    item = dict(row)
-                    servers_json = item.pop("servers_json")
-                    item["servers"] = json.loads(servers_json) if active else []
-                    catalog.append(item)
+                    catalog.append(catalog_item_from_row(row, active))
+                catalog_mode = "paginated" if paginated else "inline"
             with connect_db() as db:
                 deploy_sync = {
                     "auto_on_deploy": AUTO_SYNC_ON_DEPLOY,
@@ -2030,14 +4082,53 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         deploy_sync["last_summary"] = json.loads(summary_raw)
                     except json.JSONDecodeError:
                         deploy_sync["last_summary"] = None
+            local_country = detect_client_country(self)
+            _agent_debug_log(
+                "app.py:GET /api/bootstrap",
+                "bootstrap",
+                {
+                    "local_country": local_country,
+                    "catalog_mode": catalog_mode,
+                    "content_counts": content_counts,
+                    "cf_country": str(self.headers.get("CF-IPCountry") or ""),
+                },
+                "E",
+            )
+            remaining = None
+            pairing = ""
+            devices = []
+            if user:
+                with connect_db() as db:
+                    sub = db.execute(
+                        "SELECT * FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1",
+                        (user["id"],),
+                    ).fetchone()
+                    remaining = subscription_remaining(sub)
+                    pairing = remaining.get("pairing_code") or ""
+                    devices = [dict(row) for row in db.execute(
+                        "SELECT id, label, ip, last_seen FROM devices WHERE user_id = ? ORDER BY last_seen DESC",
+                        (user["id"],),
+                    )]
+                    if remaining.get("expired"):
+                        active = user.get("role") == "admin"
+            accept_lang = str(self.headers.get("Accept-Language") or "en").split(",")[0]
             return self.send_json(200, {
                 "user": user,
                 "has_access": active,
                 "content": catalog,
                 "content_counts": content_counts,
+                "catalog_mode": catalog_mode,
                 "plans": PLANS,
+                "pricing": pricing.plan_prices(local_country or "US"),
+                "i18n": ui_i18n.pack(accept_lang),
+                "languages": ui_i18n.languages(),
+                "subscription": remaining,
+                "pairing_code": pairing,
+                "devices": devices,
                 "demo": True,
                 "deploy_sync": deploy_sync,
+                "catalog_sources": catalog_sources.catalog_source_summary(),
+                "local_country": local_country,
             })
         if path.startswith("/api/content/") and path.endswith("/play"):
             user = self.require_user()
@@ -2046,11 +4137,27 @@ class OvaraHandler(BaseHTTPRequestHandler):
             content_id = unquote(path[len("/api/content/"): -len("/play")]).strip("/")
             if not content_id:
                 return self.send_json(400, {"error": "Content ID is required."})
+            if content_id.startswith("omdb-"):
+                try:
+                    meta = omdb_browse.detail(content_id[len("omdb-"):])
+                    resolved = streams_for_title(meta["title"], meta.get("year") or "")
+                    playable = resolve_saved_playback_servers(resolved)
+                except Exception as error:
+                    return self.send_json(502, {"error": str(error)})
+                if not playable:
+                    return self.send_json(502, {"error": "No playable stream was found for this title yet."})
+                return self.send_json(200, {"servers": renumber_playback_servers(playable)})
+            play_qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            play_se = max(1, int((play_qs.get("se") or ["1"])[0] or 1))
+            play_ep = max(1, int((play_qs.get("ep") or ["1"])[0] or 1))
             with connect_db() as db:
-                row = db.execute(
-                    "SELECT servers_json FROM content WHERE id = ? AND enabled = 1",
-                    (content_id,),
-                ).fetchone()
+                play_sql = "SELECT title, servers_json, content_type, tmdb_id FROM content WHERE id = ? AND enabled = 1"
+                if user["role"] != "admin":
+                    play_sql += f""" AND (
+                        content_type NOT IN ('movie', 'series')
+                        OR (tmdb_id IS NOT NULL AND {PLAYABLE_VOD_SOURCE_SQL})
+                    )"""
+                row = db.execute(play_sql, (content_id,)).fetchone()
                 if user["role"] != "admin":
                     subscription = db.execute(
                         "SELECT expires_at, status FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1",
@@ -2062,11 +4169,96 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "Title not found."})
             try:
                 saved_servers = json.loads(row["servers_json"] or "[]")
-                servers = resolve_saved_playback_servers(saved_servers)
-                if servers:
-                    return self.send_json(200, {"servers": servers})
             except (TypeError, json.JSONDecodeError):
                 return self.send_json(502, {"error": "The saved stream data is invalid."})
+            servers = resolve_saved_playback_servers(saved_servers)
+            if servers:
+                return self.send_json(200, {"servers": renumber_playback_servers(servers)})
+            if content_is_live_stream(content_id, row["content_type"]):
+                direct = []
+                for index, server in enumerate(saved_servers or [], start=1):
+                    if not isinstance(server, dict):
+                        continue
+                    source_url = server_playback_url(server)
+                    if not source_url:
+                        continue
+                    try:
+                        direct.append(
+                            register_playback_server(f"Server {index}", source_url, server_playback_headers(server))
+                        )
+                    except (ValueError, TypeError):
+                        continue
+                if direct:
+                    return self.send_json(200, {"servers": renumber_playback_servers(direct)})
+                return self.send_json(
+                    502,
+                    {"error": "No direct stream URL is available for this station. Sync sources or try another server."},
+                )
+            errors = []
+            collected = []
+            seen_playback = set()
+
+            def absorb(resolved_rows):
+                for playable in resolve_saved_playback_servers(resolved_rows):
+                    key = (
+                        playable.get("directUrl")
+                        or playable.get("proxyUrl")
+                        or playable.get("dashUrl")
+                        or playable.get("url")
+                    )
+                    if key and key in seen_playback:
+                        continue
+                    if key:
+                        seen_playback.add(key)
+                    collected.append(playable)
+
+            for server in saved_servers:
+                if not isinstance(server, dict):
+                    continue
+                try:
+                    provider = str(server.get("provider") or "").lower()
+                    if provider == "moviebox" and server.get("ref"):
+                        resolved, detail_path = providers.resolve(
+                            server["ref"],
+                            play_se,
+                            play_ep,
+                            api_base=server.get("api_base"),
+                            detail=server.get("detail"),
+                            host=server.get("host"),
+                            title=row["title"],
+                        )
+                        if detail_path and not server.get("detail"):
+                            with connect_db() as db:
+                                for entry in saved_servers:
+                                    if (
+                                        isinstance(entry, dict)
+                                        and entry.get("provider") == "moviebox"
+                                        and str(entry.get("ref")) == str(server["ref"])
+                                    ):
+                                        entry["detail"] = detail_path
+                                db.execute(
+                                    "UPDATE content SET servers_json = ? WHERE id = ?",
+                                    (json.dumps(saved_servers), content_id),
+                                )
+                                db.commit()
+                    else:
+                        play_server = dict(server)
+                        play_server["se"] = play_se
+                        play_server["ep"] = play_ep
+                        resolved = providers.resolve_catalog_server(play_server, row["title"])
+                    absorb(resolved)
+                except Exception as error:
+                    errors.append(str(error))
+                    continue
+            if row["content_type"] in ("movie", "series"):
+                try:
+                    absorb(streams_for_title(row["title"]))
+                except Exception:
+                    pass
+            if collected:
+                return self.send_json(200, {"servers": renumber_playback_servers(collected[:16])})
+            if errors:
+                return self.send_json(502, {"error": errors[-1]})
             try:
                 servers = resolve_drama_channel(content_id)
                 return self.send_json(200, {"servers": servers})
@@ -2076,7 +4268,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             user = self.require_user()
             if not user:
                 return
-            with connect_db() as db:
+            with closing(connect_db()) as db, db:
                 subscription = db.execute(
                     "SELECT * FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1", (user["id"],)
                 ).fetchone()
@@ -2084,7 +4276,27 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     "SELECT invoice_code, plan_key, amount_cents, created_at, email_status FROM invoices WHERE user_id = ? ORDER BY id DESC",
                     (user["id"],),
                 ).fetchall()
-            return self.send_json(200, {"subscription": dict(subscription) if subscription else None, "invoices": [dict(row) for row in invoices]})
+                payments = db.execute(
+                    """SELECT plan_key, amount, currency, status, created_at
+                       FROM payment_orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 10""",
+                    (user["id"],),
+                ).fetchall()
+            remaining = subscription_remaining(subscription)
+            devices = []
+            with connect_db() as db:
+                devices = [dict(row) for row in db.execute(
+                    "SELECT id, label, ip, last_seen FROM devices WHERE user_id = ? ORDER BY last_seen DESC",
+                    (user["id"],),
+                )]
+            return self.send_json(200, {
+                "subscription": dict(subscription) if subscription else None,
+                "remaining": remaining,
+                "pairing_code": remaining.get("pairing_code") or "",
+                "seats": remaining.get("seats") or 4,
+                "devices": devices,
+                "invoices": [dict(row) for row in invoices],
+                "payments": [dict(row) for row in payments],
+            })
         if path == "/api/admin/subscribers":
             if not self.require_user("admin"):
                 return
@@ -2118,6 +4330,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         "SELECT content_type, COUNT(*) AS count FROM content WHERE enabled = 1 GROUP BY content_type"
                     )
                 }
+                studio_content_counts = {
+                    "movie": type_counts.get("movie", 0),
+                    "series": type_counts.get("series", 0),
+                    "live": section_catalog_count(db, "live"),
+                    "radio": section_catalog_count(db, "radio"),
+                }
             with connect_db() as db:
                 summary_raw = sync_state_get(db, "deploy_sync_last_summary", "")
                 deploy_sync = {
@@ -2144,23 +4362,134 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "api_key_configured": bool(FGCODE_API_KEY),
                 "host_allowlist": sorted(ALLOWED_EMBED_HOSTS),
                 "catalog_count": count,
-                "content_counts": {kind: type_counts.get(kind, 0) for kind in ("live", "movie", "series")},
+                "content_counts": studio_content_counts,
                 "deploy_sync": deploy_sync,
+                "moviebox_configured": MOVIEBOX_SYNC,
+                "moviebox_api_count": len(providers.api_bases()),
+                "moviebox_hosts": os.environ.get(
+                    "OVARA_MOVIEBOX_HOSTS",
+                    "moviebox.ph,123moviesfree.club",
+                ).strip(),
+            })
+        if path == "/api/admin/catalog/radio-status":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                summary_raw = sync_state_get(db, "radio_sync_last_summary", "")
+                summary = None
+                if summary_raw:
+                    try:
+                        summary = json.loads(summary_raw)
+                    except json.JSONDecodeError:
+                        summary = {"raw": summary_raw}
+                return self.send_json(200, {
+                    "running": sync_state_get(db, "radio_sync_running", "0") == "1",
+                    "last_at": sync_state_get(db, "radio_sync_last_at", ""),
+                    "last_error": sync_state_get(db, "radio_sync_last_error", ""),
+                    "last_summary": summary,
+                    "radio_count": section_catalog_count(db, "radio"),
+                })
+        if path == "/api/admin/catalog/radio-sync":
+            return self.send_json(405, {
+                "error": "Use POST to start radio sync.",
+                "post": "/api/admin/catalog/radio-sync",
+                "status": "/api/admin/catalog/radio-status",
+            })
+        if path == "/api/admin/catalog/vod-bulk-status":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                summary_raw = sync_state_get(db, "vod_bulk_sync_last_summary", "")
+                summary = None
+                if summary_raw:
+                    try:
+                        summary = json.loads(summary_raw)
+                    except json.JSONDecodeError:
+                        summary = {"raw": summary_raw}
+                return self.send_json(
+                    200,
+                    {
+                        "running": sync_state_get(db, "vod_bulk_sync_running", "0") == "1",
+                        "last_at": sync_state_get(db, "vod_bulk_sync_last_at", ""),
+                        "last_error": sync_state_get(db, "vod_bulk_sync_last_error", ""),
+                        "last_summary": summary,
+                        "targets": {
+                            "movies": os.environ.get("OVARA_VOD_TARGET_MOVIES", "25000"),
+                            "series": os.environ.get("OVARA_VOD_TARGET_SERIES", "25000"),
+                        },
+                    },
+                )
+        if path == "/api/admin/catalog/vod-bulk-sync":
+            return self.send_json(405, {
+                "error": "Use POST to start VOD bulk sync.",
+                "post": "/api/admin/catalog/vod-bulk-sync",
+                "status": "/api/admin/catalog/vod-bulk-status",
+            })
+        if path == "/api/admin/catalog/metadata-status":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                summary_raw = sync_state_get(db, "vod_metadata_sync_last_summary", "")
+                try:
+                    summary = json.loads(summary_raw) if summary_raw else None
+                except json.JSONDecodeError:
+                    summary = {"raw": summary_raw}
+                return self.send_json(200, {
+                    "configured": bool(movie_recommendations._api_key()),
+                    "running": sync_state_get(db, "vod_metadata_sync_running", "0") == "1",
+                    "last_at": sync_state_get(db, "vod_metadata_sync_last_at", ""),
+                    "last_error": sync_state_get(db, "vod_metadata_sync_last_error", ""),
+                    "last_summary": summary,
+                    **vod_metadata_counts(db),
+                })
+        if path == "/api/admin/catalog/metadata-sync":
+            return self.send_json(405, {
+                "error": "Use POST to start metadata classification.",
+                "post": "/api/admin/catalog/metadata-sync",
+                "status": "/api/admin/catalog/metadata-status",
             })
         if path.startswith("/api/"):
-            return self.send_json(404, {"error": "API route not found."})
+            return self.send_json(404, {"error": "API route not found.", "path": path})
         self.serve_static(path)
 
     def do_POST(self):
         if not self.check_origin():
             return self.send_json(403, {"error": "Origin not allowed."})
-        path = urlparse(self.path).path
+        path, _catalog_query = self._api_path_and_query(self.path)
+        if path == "/api/webhooks/nardopay":
+            if not NARDOPAY_WEBHOOK_SECRET:
+                return self.send_json(503, {"error": "NardoPay webhook verification is not configured."})
+            try:
+                raw_body = self.read_raw_body()
+            except ValueError:
+                return self.send_json(413, {"error": "Webhook request is too large."})
+            signature = self.headers.get("X-NardoPay-Signature", "")
+            if not verify_nardopay_signature(raw_body, signature, NARDOPAY_WEBHOOK_SECRET):
+                return self.send_json(401, {"error": "Invalid NardoPay webhook signature."})
+            try:
+                event = json.loads(raw_body)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return self.send_json(400, {"error": "Invalid webhook JSON."})
+            if not isinstance(event, dict):
+                return self.send_json(400, {"error": "Webhook body must be an object."})
+            header_event = self.headers.get("X-NardoPay-Event")
+            if header_event and header_event != event.get("event"):
+                return self.send_json(400, {"error": "Webhook event header does not match its body."})
+            try:
+                outcome = apply_nardopay_event(event)
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+            return self.send_json(200, {"ok": True, "outcome": outcome})
         try:
-            max_body_bytes = 12 * 1024 * 1024 if path == "/api/admin/catalog/import" else 65536
+            max_body_bytes = 256 * 1024 * 1024 if path == "/api/admin/catalog/import" else 65536
             data = self.read_json(max_body_bytes)
         except (ValueError, json.JSONDecodeError):
             return self.send_json(400, {"error": "Invalid request body."})
         if path == "/api/auth/register":
+            return self.send_json(403, {"error": "Accounts are created from this device automatically. Use a device code to share a plan."})
             email = str(data.get("email", "")).strip().lower()
             username = str(data.get("username", "")).strip().lower()
             password = str(data.get("password", ""))
@@ -2196,6 +4525,103 @@ class OvaraHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True}, {
                 "Set-Cookie": f"ovara_session=; {self.session_cookie_suffix(0)}"
             })
+        if path == "/api/payments/nardopay/checkout":
+            user = self.require_user()
+            if not user:
+                return
+            plan_key = data.get("plan")
+            if not isinstance(plan_key, str):
+                return self.send_json(400, {"error": "Choose a valid subscription plan."})
+            plan = PLANS.get(plan_key)
+            if not plan:
+                return self.send_json(400, {"error": "Choose a valid subscription plan."})
+            endpoint = urlparse(NARDOPAY_CREATE_PAYMENT_LINK_URL)
+            webhook = valid_public_url(NARDOPAY_WEBHOOK_URL, allowed_schemes=("https",))
+            if (
+                not NARDOPAY_API_KEY
+                or NARDOPAY_API_KEY == "YOUR_API_KEY_HERE"
+                or not NARDOPAY_WEBHOOK_SECRET
+                or NARDOPAY_WEBHOOK_SECRET == "YOUR_WEBHOOK_SIGNING_SECRET_HERE"
+                or endpoint.scheme != "https"
+                or endpoint.hostname.lower() != "mczqwqsvumfsneoknlep.supabase.co"
+                or endpoint.username
+                or endpoint.password
+                or endpoint.path != "/functions/v1/create-payment-link-api"
+                or not webhook
+                or urlparse(webhook).path.rstrip("/") != "/api/webhooks/nardopay"
+            ):
+                return self.send_json(503, {
+                    "error": "NardoPay is not configured. Set its API key, webhook signing secret, and public HTTPS webhook URL on the server."
+                })
+
+            order_id = secrets.token_urlsafe(24)
+            created_at = now_iso()
+            with closing(connect_db()) as db, db:
+                db.execute(
+                    """INSERT INTO payment_orders
+                       (id, user_id, plan_key, amount, currency, status, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'creating', ?)""",
+                    (order_id, user["id"], plan_key, plan["amount"], plan["currency"], created_at),
+                )
+            payload = {
+                "link_type": "payment",
+                "product_name": f"Ovara+ {plan['label']} subscription",
+                "amount_mode": "fixed",
+                "amount": plan["amount"],
+                "description": f"{plan['label']} Ovara+ access for up to {plan['seats']} devices",
+                "metadata": {"order_id": order_id, "user_id": str(user["id"]), "plan_key": plan_key},
+                "webhook_url": webhook,
+            }
+            request = urllib.request.Request(
+                NARDOPAY_CREATE_PAYMENT_LINK_URL,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {NARDOPAY_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    provider_response = json.loads(response.read(65536))
+            except urllib.error.HTTPError as error:
+                status = "creation_unknown" if error.code >= 500 else "failed"
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = ? WHERE id = ?", (status, order_id))
+                if status == "creation_unknown":
+                    return self.send_json(502, {
+                        "error": "NardoPay did not confirm checkout creation. Check the NardoPay dashboard before retrying."
+                    })
+                return self.send_json(502, {"error": "NardoPay rejected checkout creation. Check the server configuration."})
+            except (urllib.error.URLError, TimeoutError, OSError):
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
+                return self.send_json(502, {
+                    "error": "NardoPay did not confirm checkout creation. Check the NardoPay dashboard before retrying."
+                })
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
+                return self.send_json(502, {
+                    "error": "NardoPay returned an unreadable response. Check its dashboard before retrying."
+                })
+            checkout_url = str(provider_response.get("url") or "").strip() if isinstance(provider_response, dict) else ""
+            link_id = str(provider_response.get("link_id") or "").strip() if isinstance(provider_response, dict) else ""
+            checkout = valid_public_url(checkout_url, allowed_schemes=("https",))
+            if not isinstance(provider_response, dict) or provider_response.get("success") is not True or not checkout or not link_id:
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
+                return self.send_json(502, {
+                    "error": "NardoPay returned an invalid checkout response. Check its dashboard before retrying."
+                })
+            with closing(connect_db()) as db, db:
+                db.execute(
+                    """UPDATE payment_orders
+                       SET status = 'pending', provider_link_id = ?, checkout_url = ?
+                       WHERE id = ?""",
+                    (link_id, checkout, order_id),
+                )
+            return self.send_json(200, {"ok": True, "order_id": order_id, "checkout_url": checkout})
         if path == "/api/admin/content":
             user = self.require_user("admin")
             if not user:
@@ -2258,7 +4684,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                             if not url:
                                 totals["skipped"] += 1
                                 totals["sources"].append({"url": raw_url, "error": "invalid URL"})
-                                continue
+                            continue
                             try:
                                 payload = fetch_catalog_url(url)
                                 result = import_manifest_payload(
@@ -2307,6 +4733,79 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": str(error)})
             except Exception as error:
                 return self.send_json(502, {"error": "Catalog sync failed: " + str(error)})
+        if path == "/api/admin/catalog/moviebox-sync":
+            user = self.require_user("admin")
+            if not user:
+                return
+            if not MOVIEBOX_SYNC:
+                return self.send_json(400, {"error": "Set OVARA_MOVIEBOX_API in .env to your Moviebox-API base URL (see docs/MOVIEBOX.md)."})
+            try:
+                with connect_db() as db:
+                    result = sync_providers_into_db(db, user["id"])
+                return self.send_json(200, {"ok": True, **result})
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+            except Exception as error:
+                return self.send_json(502, {"error": "MovieBox sync failed: " + str(error)})
+        if path == "/api/admin/catalog/radio-sync":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                if sync_state_get(db, "radio_sync_running", "0") == "1":
+                    return self.send_json(409, {"error": "Radio sync is already running."})
+                sync_state_set(db, "radio_sync_running", "1")
+                db.commit()
+
+            def _radio_job():
+                try:
+                    run_radio_browser_catalog_sync()
+                finally:
+                    with connect_db() as db:
+                        sync_state_set(db, "radio_sync_running", "0")
+                        db.commit()
+
+            threading.Thread(target=_radio_job, name="radio-browser-sync-admin", daemon=True).start()
+            return self.send_json(202, {"ok": True, "status": "started"})
+        if path == "/api/admin/catalog/vod-bulk-sync":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                if sync_state_get(db, "vod_bulk_sync_running", "0") == "1":
+                    return self.send_json(409, {"error": "VOD bulk sync is already running."})
+            threading.Thread(target=run_vod_bulk_catalog_sync, name="vod-bulk-sync-admin", daemon=True).start()
+            return self.send_json(202, {"ok": True, "status": "started"})
+        if path == "/api/admin/catalog/metadata-sync":
+            user = self.require_user("admin")
+            if not user:
+                return
+            if not movie_recommendations._api_key():
+                return self.send_json(503, {
+                    "error": "Set OVARA_TMDB_API_KEY in the server .env file before classifying titles.",
+                })
+            if not VOD_METADATA_SYNC_LOCK.acquire(blocking=False):
+                return self.send_json(409, {"error": "Metadata classification is already running."})
+            with connect_db() as db:
+                if sync_state_get(db, "vod_metadata_sync_running", "0") == "1":
+                    VOD_METADATA_SYNC_LOCK.release()
+                    return self.send_json(409, {"error": "Metadata classification is already running."})
+                sync_state_set(db, "vod_metadata_sync_running", "1")
+                db.commit()
+            try:
+                threading.Thread(
+                    target=run_vod_metadata_sync,
+                    name="vod-metadata-sync-admin",
+                    daemon=True,
+                ).start()
+            except RuntimeError as error:
+                VOD_METADATA_SYNC_LOCK.release()
+                with connect_db() as db:
+                    sync_state_set(db, "vod_metadata_sync_running", "0")
+                    sync_state_set(db, "vod_metadata_sync_last_error", str(error))
+                    db.commit()
+                return self.send_json(500, {"error": "Could not start metadata classification."})
+            return self.send_json(202, {"ok": True, "status": "started"})
         if path == "/api/admin/catalog/deploy-sync":
             user = self.require_user("admin")
             if not user:
@@ -2324,32 +4823,40 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     return self.send_json(409, {"error": "Deploy catalog sync is already running."})
             threading.Thread(target=run_deploy_catalog_sync, name="deploy-catalog-sync", daemon=True).start()
             return self.send_json(202, {"ok": True, "status": "started"})
-        if path == "/api/demo/subscribe":
+        if path == "/api/device/claim":
+            fingerprint = str(data.get("fingerprint") or "")
+            label = str(data.get("label") or "This device")
+            try:
+                with connect_db() as db:
+                    user = claim_device_user(db, fingerprint, client_ip(self), label)
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+            return self.start_session(user, remember=True)
+        if path == "/api/device/pair":
             user = self.require_user()
             if not user:
                 return
-            plan_key = data.get("plan")
-            if plan_key not in PLANS:
-                return self.send_json(400, {"error": "Choose a valid plan."})
-            plan = PLANS[plan_key]
-            start = datetime.now(timezone.utc)
+            code = str(data.get("code") or "").strip().upper()
+            if len(code) < 4:
+                return self.send_json(400, {"error": "Enter the device code from Account."})
             with connect_db() as db:
-                existing = db.execute(
-                    "SELECT expires_at FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1", (user["id"],)
+                owner_sub = db.execute(
+                    "SELECT * FROM subscriptions WHERE pairing_code = ? AND status = 'active' ORDER BY expires_at DESC LIMIT 1",
+                    (code,),
                 ).fetchone()
-                if existing and datetime.fromisoformat(existing["expires_at"]) > start:
-                    start = datetime.fromisoformat(existing["expires_at"])
-                end = add_months(start, plan["months"])
-                db.execute(
-                    "INSERT INTO subscriptions (user_id, plan_key, started_at, expires_at, status) VALUES (?, ?, ?, ?, 'active')",
-                    (user["id"], plan_key, now_iso(), end.isoformat(timespec="seconds")),
-                )
-                code = "OV-" + datetime.now(timezone.utc).strftime("%Y%m%d") + "-" + secrets.token_hex(3).upper()
-                db.execute(
-                    "INSERT INTO invoices (user_id, invoice_code, plan_key, amount_cents, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (user["id"], code, plan_key, plan["price_cents"], now_iso()),
-                )
-            return self.send_json(200, {"ok": True, "invoice": code, "email_status": "preview only; no email sent"})
+                if not owner_sub or owner_sub["expires_at"] <= now_iso():
+                    return self.send_json(404, {"error": "That device code is not active."})
+                seats = int(owner_sub["seats"] or PLANS.get(owner_sub["plan_key"], {}).get("seats", 4))
+                used = db.execute("SELECT COUNT(*) FROM devices WHERE user_id = ?", (owner_sub["user_id"],)).fetchone()[0]
+                this_device = db.execute("SELECT id FROM devices WHERE user_id = ?", (user["id"],)).fetchone()
+                if used >= seats and owner_sub["user_id"] != user["id"]:
+                    return self.send_json(403, {"error": f"This plan already has {seats} devices in use."})
+                if this_device:
+                    db.execute("UPDATE devices SET user_id = ?, last_seen = ? WHERE id = ?", (owner_sub["user_id"], now_iso(), this_device["id"]))
+                owner = db.execute("SELECT id, email, role FROM users WHERE id = ?", (owner_sub["user_id"],)).fetchone()
+            return self.start_session(user_view(owner), remember=True)
+        if path == "/api/demo/subscribe":
+            return self.send_json(410, {"error": "Demo subscriptions are disabled. Use NardoPay checkout."})
         return self.send_json(404, {"error": "API route not found."})
 
     def do_PUT(self):
@@ -2365,8 +4872,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
         try:
             data = self.read_json()
             servers = data.get("servers")
-            if not isinstance(servers, list) or len(servers) > 10:
-                raise ValueError("Provide up to 10 servers.")
+            if not isinstance(servers, list) or len(servers) > 16:
+                raise ValueError("Provide up to 16 servers.")
             title = str(data.get("title", "")).strip()[:200]
             content_type = str(data.get("content_type", "live")).strip().lower()
             country = normalize_country(data.get("country"))
@@ -2538,8 +5045,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 proxied_source = f"http://127.0.0.1:{self.server.server_port}/api/media/{token}/playlist"
                 command.extend([
                     "-f", "hls", "-allowed_extensions", "ALL",
-                    "-i", proxied_source,
-                ])
+                "-i", proxied_source,
+            ])
         else:
             headers = "".join(f"{key}: {value}\r\n" for key, value in source.get("headers", {}).items())
             if source["url"].startswith("https://"):
@@ -2653,6 +5160,10 @@ class OvaraHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     initialize_db()
     start_deploy_catalog_sync_background()
+    start_moviebox_sync_background()
+    start_radio_browser_sync_background()
+    start_vod_bulk_sync_background()
+    threading.Thread(target=_warm_omdb_shelves, name="omdb-warm", daemon=True).start()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
     port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))
     display_host = host

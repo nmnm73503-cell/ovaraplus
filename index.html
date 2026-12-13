@@ -3,75 +3,167 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101416">
+  <meta name="theme-color" content="#080d1c">
   <title>OVARA+ | Entertainment, elevated</title>
+  <link rel="icon" type="image/svg+xml" href="assets/ovara-plus-mark.svg?v=20261213brand">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=20261213quality">
 </head>
 <body>
   <div class="intro" id="intro" aria-label="Ovara Plus">
-    <div class="intro-mark" aria-hidden="true">
-      <span class="brand-ring"></span>
-      <span class="brand-plus"><i></i><b></b></span>
-      <span class="brand-shine"></span>
+    <div class="intro-mark">
+      <img class="brand-logo" src="assets/ovara-plus-mark.svg?v=20261213brand" alt="">
     </div>
     <div class="intro-wordmark">OVARA<span>+</span></div>
+    <div class="intro-tagline">ENTERTAINMENT, ELEVATED</div>
   </div>
 
-  <div class="app-shell" id="app-shell" inert>
+  <main class="welcome-screen hidden" id="welcome-screen" aria-labelledby="welcome-title">
+    <header class="welcome-header">
+      <a class="welcome-brand" href="/" aria-label="OVARA+ start">
+        <img class="mini-mark" src="/assets/ovara-plus-mark.svg?v=20261213brand" alt="">
+        <span>OVARA<span class="plus">+</span></span>
+      </a>
+      <a class="welcome-admin" href="/admin">Admin sign in</a>
+    </header>
+    <section class="welcome-content">
+      <p class="eyebrow"><span class="eyebrow-line"></span> YOUR ENTERTAINMENT, YOUR WAY</p>
+      <h1 id="welcome-title">Where would you like to <em>watch?</em></h1>
+      <p class="welcome-description">Choose an Android app for your device, or continue with Ovara+ on the web.</p>
+      <div class="download-options" aria-label="Android app downloads">
+        <a class="download-option" data-apk="androidTv" href="#" aria-disabled="true">
+          <span class="download-device-icon" aria-hidden="true">▣</span>
+          <span class="download-copy"><strong>Android TV</strong><small data-apk-status>APK coming soon</small></span>
+          <span class="download-arrow" aria-hidden="true">↓</span>
+        </a>
+        <a class="download-option" data-apk="tablet" href="#" aria-disabled="true">
+          <span class="download-device-icon" aria-hidden="true">▤</span>
+          <span class="download-copy"><strong>Android tablet</strong><small data-apk-status>APK coming soon</small></span>
+          <span class="download-arrow" aria-hidden="true">↓</span>
+        </a>
+        <a class="download-option" data-apk="phone" href="#" aria-disabled="true">
+          <span class="download-device-icon" aria-hidden="true">▯</span>
+          <span class="download-copy"><strong>Android phone</strong><small data-apk-status>APK coming soon</small></span>
+          <span class="download-arrow" aria-hidden="true">↓</span>
+        </a>
+      </div>
+      <div class="welcome-divider"><span>OR</span></div>
+      <button class="button button-primary welcome-continue" id="continue-to-web" type="button">Continue to web <b>→</b></button>
+      <p class="welcome-footnote">No download needed. Continue in your browser.</p>
+    </section>
+    <footer class="welcome-footer">OVARA+ <span>·</span> ENTERTAINMENT, ELEVATED</footer>
+  </main>
+
+  <div class="app-shell hidden" id="app-shell" inert>
     <aside class="sidebar">
       <a class="wordmark" href="#home" aria-label="Ovara Plus home">
-        <span class="mini-mark"><i></i><b></b></span><span>OVARA<span class="plus">+</span></span>
+        <img class="mini-mark" src="assets/ovara-plus-mark.svg?v=20261213brand" alt=""><span>OVARA<span class="plus">+</span></span>
       </a>
       <nav class="primary-nav" aria-label="Main navigation">
-        <button class="nav-item active" data-view="live"><span class="nav-icon">◉</span><span>Live TV</span><b class="nav-count" id="live-count">0</b></button>
-        <button class="nav-item" data-view="movies"><span class="nav-icon">▣</span><span>Movies</span><b class="nav-count" id="movie-count">0</b></button>
-        <button class="nav-item" data-view="series"><span class="nav-icon">▤</span><span>Series</span><b class="nav-count" id="series-count">0</b></button>
-        <button class="nav-item" data-view="my-list"><span class="nav-icon">♡</span>My List</button>
-        <button class="nav-item" data-view="plan"><span class="nav-icon">◇</span>Account &amp; plan</button>
-        <button class="nav-item admin-only hidden" data-view="admin"><span class="nav-icon">▤</span>Studio</button>
+        <button class="nav-item active" data-view="live"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="3"></rect><path d="m10 10 5 2-5 2z"></path></svg></span><span data-i18n="live">Live TV</span><b class="nav-count" id="live-count">0</b></button>
+        <button class="nav-item" data-view="radio"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 10a10 10 0 0 1 14 0M8 13a6 6 0 0 1 8 0m-5 3a2 2 0 0 1 2 0"></path><circle cx="12" cy="19" r="1"></circle></svg></span><span data-i18n="radio">Radio</span><b class="nav-count" id="radio-count">0</b></button>
+        <button class="nav-item" data-view="movies"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M7 4v4m5-4v4m5-4v4M7 16v4m5-4v4m5-4v4"></path></svg></span><span data-i18n="movies">Movies</span><b class="nav-count" id="movie-count">0</b></button>
+        <button class="nav-item" data-view="series"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="3"></rect><path d="M9 8h6m-6 4h6m-6 4h3"></path></svg></span><span data-i18n="series">Series</span><b class="nav-count" id="series-count">0</b></button>
+        <button class="nav-item" data-view="my-list"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 8.5c0 4.5-8 10-8 10s-8-5.5-8-10a4 4 0 0 1 8-1 4 4 0 0 1 8 1Z"></path></svg></span><span data-i18n="list">My List</span></button>
+        <button class="nav-item" data-view="plan"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg></span><span data-i18n="plan">Account</span></button>
+        <button class="nav-item admin-only hidden" data-view="admin"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V8l8-5 8 5v12h-5v-6H9v6z"></path></svg></span>Studio</button>
       </nav>
       <div class="sidebar-bottom">
-        <div class="connection"><span class="status-dot"></span>Demo environment</div>
+        <div class="connection"><span class="status-dot"></span>Ovara+ online</div>
         <button class="text-button" id="open-auth">Sign in</button>
       </div>
     </aside>
 
     <main class="main-content">
       <header class="topbar">
-        <div class="mobile-brand"><span class="mini-mark"><i></i><b></b></span>OVARA<span>+</span></div>
+        <div class="mobile-brand"><img class="mini-mark" src="assets/ovara-plus-mark.svg?v=20261213brand" alt=""><span>OVARA<span class="plus">+</span></span></div>
         <div class="topbar-actions">
-          <label class="search-wrap" id="search-wrap"><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Search channels, movies, series…" aria-label="Search all content"><button type="button" class="search-clear hidden" id="search-clear" aria-label="Clear search">×</button></label>
-          <button class="account-chip" id="account-chip"><span class="avatar">O</span><span id="account-label">Sign in</span></button>
+          <div class="topbar-note">New releases, global favorites, and your full library.</div>
+          <select id="lang-select" aria-label="Language"></select>
+          <button class="account-chip" id="account-chip"><span class="avatar">O</span><span id="account-label">Account</span></button>
           <button class="icon-button hidden" id="logout-button" aria-label="Sign out" title="Sign out">↪</button>
         </div>
       </header>
 
       <section class="view active" id="view-home">
         <section class="catalog-section" id="collection">
+          <p class="expiry-banner hidden" id="expiry-banner"></p>
           <div class="catalog-heading"><div><div class="eyebrow muted-eyebrow" id="catalog-eyebrow">LIVE TELEVISION</div><h1 id="catalog-title">Live TV</h1><p id="catalog-description">Browse channels and tune in live.</p></div><div class="catalog-total"><strong id="catalog-count">0</strong><span id="catalog-count-label">channels</span></div></div>
-          <div class="country-browser" id="country-browser"><span>COUNTRY</span><div class="filter-row" id="filters" aria-label="Filter live channels by country"></div></div>
+          <div class="catalog-toolbar">
+            <label class="search-wrap catalog-search-wrap" id="catalog-search-wrap"><span aria-hidden="true">⌕</span><input id="catalog-search-input" type="text" placeholder="Search live TV channels…" aria-label="Search this section"><button type="button" class="search-clear hidden" id="catalog-search-clear" aria-label="Clear search">×</button></label>
+          </div>
+          <section class="browse-home hidden" id="recommendations-section" aria-label="New and trending movie and series picks">
+            <div class="browse-places">
+              <button type="button" class="small-button" data-shelf-jump="new">New</button>
+              <button type="button" class="small-button" data-shelf-jump="trending">Trending</button>
+              <button type="button" class="small-button" data-shelf-jump="grid">Full library</button>
+            </div>
+            <div class="browse-hero hidden" id="browse-hero"></div>
+            <div id="browse-rows"></div>
+          </section>
+          <section class="title-stage hidden" id="title-stage" aria-label="Title">
+            <div class="title-stage-top">
+              <img id="title-stage-poster" alt="" class="hidden">
+              <div class="title-stage-copy">
+                <div class="title-stage-heading">
+                  <p class="eyebrow muted-eyebrow" id="title-stage-kind">MOVIE</p>
+                  <button type="button" class="small-button" id="title-stage-close">Close</button>
+                </div>
+                <h2 id="title-stage-name"></h2>
+                <p id="title-stage-imdb" class="title-imdb hidden"></p>
+                <div class="title-stage-genres" id="title-stage-genres"></div>
+                <p id="title-stage-plot"></p>
+                <div class="player-episode-row hidden" id="title-episode-row">
+                  <label>Season <select id="title-season-select" aria-label="Season"></select></label>
+                  <label>Episode <select id="title-episode-select" aria-label="Episode"></select></label>
+                  <button type="button" class="small-button" id="title-episode-play">Play episode</button>
+                </div>
+              </div>
+            </div>
+            <div id="title-stage-player"></div>
+          </section>
+          <div class="radio-stage hidden" id="radio-stage" aria-hidden="true">
+            <div class="radio-stage-glow" aria-hidden="true"></div>
+            <div class="radio-stage-inner">
+              <p class="eyebrow muted-eyebrow">NOW PLAYING</p>
+              <h2 class="radio-stage-title" id="radio-stage-title">Pick a station</h2>
+              <p class="radio-stage-meta" id="radio-stage-meta">Browse internet radio from public directories</p>
+              <div class="radio-equalizer" id="radio-equalizer" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+            </div>
+          </div>
+          <aside class="radio-mini-player hidden" id="radio-mini-player" aria-label="Radio playback controls">
+            <div class="radio-mini-identity">
+              <span class="radio-mini-mark" aria-hidden="true">♫</span>
+              <span><strong id="radio-mini-title">Radio</strong><small id="radio-mini-meta">Now playing</small></span>
+            </div>
+            <button type="button" class="radio-mini-control" id="radio-mini-toggle" aria-label="Pause radio" title="Pause">Ⅱ</button>
+            <label class="radio-mini-volume"><span aria-hidden="true">♪</span><input id="radio-mini-volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Radio volume"></label>
+            <button type="button" class="radio-mini-close" id="radio-mini-close" aria-label="Stop radio" title="Stop radio">×</button>
+          </aside>
+          <div class="country-browser" id="country-browser"><span>COUNTRY</span><div class="filter-row" id="filters" aria-label="Filter catalog"></div></div>
           <div class="catalog-grid" id="catalog-grid"><div class="loading">Loading collection…</div></div>
           <div class="catalog-pagination" id="catalog-pagination" aria-live="polite"></div>
           <div class="catalog-sentinel" id="catalog-sentinel" aria-hidden="true"></div>
           <div class="empty-catalog hidden" id="empty-catalog"></div>
         </section>
-        <footer class="footer"><span>OVARA+ · LIVE TV, MOVIES &amp; SERIES</span><span>Catalog availability depends on authorized sources.</span></footer>
+        <footer class="footer"><span>OVARA+ · LIVE TV · RADIO · MOVIES · SERIES</span><span>Metadata uses the <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">TMDB API</a>; this product is not endorsed or certified by TMDB.</span><span>Catalog availability depends on authorized sources.</span></footer>
       </section>
 
       <section class="view page-view" id="view-plan">
         <div class="page-heading"><div class="eyebrow muted-eyebrow">YOUR MEMBERSHIP</div><h1>Everything you love.<br><em>One place.</em></h1><p>Choose a plan to preview the subscriber experience. No real payment is processed in this prototype.</p></div>
         <div class="current-plan" id="current-plan"></div>
         <div class="plans-grid" id="plans-grid"></div>
+        <div class="device-share" id="device-share"></div>
         <div class="invoice-area" id="invoice-area"></div>
+        <div class="price-book" id="price-book"></div>
       </section>
 
       <section class="view page-view" id="view-admin">
-        <div class="page-heading admin-heading"><div><div class="eyebrow muted-eyebrow">OVARA+ STUDIO</div><h1>Control room<span class="title-plus">+</span></h1><p>Manage stream links and keep an eye on subscriber status.</p></div><div class="demo-tag"><span></span>LOCAL DEMO</div></div>
+        <div class="page-heading admin-heading"><div><div class="eyebrow muted-eyebrow">OVARA+ STUDIO</div><h1>Control room<span class="title-plus">+</span></h1><p>Manage stream links and keep an eye on subscriber status.</p></div></div>
         <div class="catalog-metrics" id="admin-catalog-metrics"></div>
-        <div class="admin-toolbar"><div class="fgcode-status" id="fgcode-status">Catalog provider: checking…</div><div class="admin-actions"><button class="small-button" id="new-content">+ Add title</button><button class="small-button" id="import-manifest">Import manifest</button><button class="small-button" id="fgcode-sync">Sync catalog</button></div></div>
+        <div class="admin-toolbar"><div class="fgcode-status" id="fgcode-status">Catalog provider: checking…</div><div class="admin-actions"><button class="small-button" id="new-content">+ Add title</button><button class="small-button" id="import-manifest">Import manifest</button><button class="small-button" id="moviebox-sync">Sync MovieBox</button><button class="small-button" id="vod-metadata-sync">Classify Movies &amp; Series</button><button class="small-button" id="radio-sync">Sync Radio</button><button class="small-button" id="fgcode-sync">Sync live TV</button></div><p class="fgcode-status" id="vod-metadata-status" aria-live="polite"></p></div>
         <div class="admin-tabs"><button class="admin-tab active" data-admin-tab="links">Content &amp; links</button><button class="admin-tab" data-admin-tab="subscribers">Subscribers</button></div>
         <div class="admin-panel" id="admin-links"><div class="admin-list-toolbar"><input id="admin-content-search" type="search" placeholder="Filter titles, countries, types" aria-label="Filter catalog entries"><span id="admin-content-count"></span></div><div class="admin-list" id="admin-list"></div></div>
         <div class="admin-panel hidden" id="admin-subscribers"><div class="table-wrap" id="subscriber-table"></div></div>
@@ -84,10 +176,10 @@
   <div class="modal-backdrop hidden" id="auth-modal" role="presentation">
     <section class="modal auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-title">
       <button class="modal-close" data-close aria-label="Close">×</button>
-      <div class="modal-mark"><span class="mini-mark"><i></i><b></b></span></div>
+      <div class="modal-mark"><img class="mini-mark" src="assets/ovara-plus-mark.svg?v=20261213brand" alt=""></div>
       <div class="eyebrow muted-eyebrow">WELCOME TO OVARA+</div>
       <h2 id="auth-title">Your next story<br><em>starts here.</em></h2>
-      <div class="auth-tabs"><button class="auth-tab active" data-auth-mode="login">Sign in</button><button class="auth-tab" data-auth-mode="register">Create account</button></div>
+      <div class="auth-tabs"><button class="auth-tab active" data-auth-mode="login">Studio sign-in</button></div>
       <form id="auth-form">
         <label id="identity-label">Email or username<input name="identity" type="text" autocomplete="username" placeholder="you@example.com or username" required maxlength="254"></label>
         <label id="username-field" class="hidden">Choose a username<input name="username" type="text" autocomplete="username" placeholder="3–32 letters, numbers, or _" minlength="3" maxlength="32" pattern="[a-zA-Z0-9_]{3,32}"></label>
@@ -96,7 +188,6 @@
         <button class="button button-primary full-button" id="auth-submit" type="submit">Sign in <b>→</b></button>
         <p class="form-message" id="auth-message" aria-live="polite"></p>
       </form>
-      <button class="test-account-button" id="test-account-button" type="button"><span>TEST ACCOUNT</span><b>tester@ovaraplus.local</b><small>Fill demo credentials</small></button>
       <div class="auth-divider"><span></span>OR CONTINUE WITH<span></span></div>
       <div class="oauth-row"><button class="oauth-button" disabled title="OAuth setup required"><b>G</b> Google <small>Setup pending</small></button><button class="oauth-button" disabled title="OAuth setup required"><b>●</b> Apple <small>Setup pending</small></button></div>
       <p class="modal-footnote">Google and Apple sign-in will activate after provider credentials are configured.</p>
@@ -107,8 +198,18 @@
     <section class="modal player-modal live-player" role="dialog" aria-modal="true" aria-labelledby="player-title">
       <button class="modal-close" data-close aria-label="Close">×</button>
       <div class="player-screen" id="player-screen">
+        <div class="radio-player-art hidden" id="radio-player-art" aria-hidden="true">
+          <div class="radio-disc"><img id="radio-player-poster" alt=""></div>
+          <div class="radio-equalizer radio-equalizer-lg" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+        </div>
         <video id="player-video" autoplay playsinline></video>
         <div class="live-player-top"><span class="live-badge" id="player-mode-badge"><i></i> LIVE</span><span class="live-format" id="player-format">AUTO</span></div>
+        <div class="player-seek-zones hidden" id="player-seek-zones">
+          <button type="button" class="seek-zone" id="player-dbl-back" aria-label="Double tap to go back 10 seconds"></button>
+          <button type="button" class="seek-zone" id="player-dbl-fwd" aria-label="Double tap to go forward 10 seconds"></button>
+        </div>
+        <div class="seek-flash seek-flash-back" id="seek-flash-back" aria-hidden="true">−10s</div>
+        <div class="seek-flash seek-flash-fwd" id="seek-flash-fwd" aria-hidden="true">+10s</div>
         <div class="player-loading hidden" id="player-loading" role="status">Loading video…</div>
         <div class="live-player-controls">
           <div class="player-seek-row hidden" id="player-seek-row">
@@ -116,9 +217,11 @@
             <span class="player-time" id="player-time">0:00 / 0:00</span>
           </div>
           <div class="live-control-group">
+            <button type="button" class="live-control" id="player-skip-back" aria-label="Back 10 seconds" title="Back 10 seconds">−10s</button>
             <button type="button" class="live-control" id="player-play" aria-label="Pause stream" title="Pause or resume">Ⅱ</button>
+            <button type="button" class="live-control" id="player-skip-fwd" aria-label="Forward 10 seconds" title="Forward 10 seconds">+10s</button>
             <button type="button" class="live-control" id="player-mute" aria-label="Mute" title="Mute or unmute">🔊</button>
-            <button type="button" class="player-sound-start" id="player-sound-start">Tap for sound</button>
+            <button type="button" class="hidden player-sound-start" id="player-sound-start" aria-hidden="true">Tap for sound</button>
             <span class="live-channel-label" id="player-live-title"></span>
           </div>
           <div class="live-control-group">
@@ -127,7 +230,7 @@
           </div>
         </div>
       </div>
-      <div class="player-details"><div><div class="eyebrow muted-eyebrow" id="player-category">OVARA+ DEMO</div><h2 id="player-title"></h2></div><div class="player-controls"><select id="player-server-select" aria-label="Select stream server"></select><button class="button button-quiet" data-close>Close</button></div></div>
+      <div class="player-details"><div><div class="eyebrow muted-eyebrow" id="player-category">OVARA+ DEMO</div><h2 id="player-title"></h2><div class="player-episode-row hidden" id="player-episode-row"><label>Season <select id="player-season-select" aria-label="Season"></select></label><label>Episode <select id="player-episode-select" aria-label="Episode"></select></label><button type="button" class="small-button" id="player-episode-load">Load episode</button></div></div><div class="player-controls"><select id="player-server-select" aria-label="Select stream server"></select><select id="player-fit-select" class="player-fit-select hidden" aria-label="Video fit"><option value="contain">Fit</option><option value="cover">Fill</option></select><button class="button button-quiet" data-close>Close</button></div></div>
     </section>
   </div>
 
@@ -188,6 +291,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js" defer></script>
   <script src="config.js?v=20261213c" defer></script>
-  <script src="app.js?v=20261213c" defer></script>
+  <script src="app.js?v=20261213pricing" defer></script>
 </body>
 </html>

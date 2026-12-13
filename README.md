@@ -19,11 +19,13 @@ Use two GitHub **Deploy** flows: API first, then the web UI.
 
 **Optional:** `OVARA_MOVIES_SERIES_MANIFEST_URL` — public JSON manifest URL instead of (or in addition to) the repo file.
 
+**Movies/series from MovieBox:** run [Moviebox-API](https://github.com/faisaljs/Moviebox-API), set `OVARA_MOVIEBOX_API` in `.env`, then **Studio → Sync MovieBox**. See [`docs/MOVIEBOX.md`](docs/MOVIEBOX.md).
+
 **Canonical URL (local):** `http://127.0.0.1:8768`, or `http://<LAN-IP>:8768` on your LAN.
 
 Do not use port `8765` for this implementation; it may be an older listener that does not include the live catalog and playback routes.
 
-A local-first, streaming-style prototype for Ovara+: separate Live TV, Movies, Series, and My List sections; global search; country filters; a catalog editor; account flow; and demo plans. The app uses Python's standard library and SQLite. Live-stream compatibility playback also requires `curl` and `ffmpeg` on the host.
+A local-first, streaming-style prototype for Ovara+: separate Live TV, Movies, Series, and My List sections; global search; country filters; a catalog editor; device accounts; and subscription checkout. The app uses Python's standard library and SQLite. Live-stream compatibility playback also requires `curl` and `ffmpeg` on the host.
 
 ## Run locally
 
@@ -48,11 +50,26 @@ Hosts must be exact hostnames and stream links must use HTTPS. The current SQLit
 **Docker (VPS or any host with Docker):**
 
 ```bash
-export OVARA_ADMIN_PASSWORD='your-secure-password'
+cp .env.example .env
+# Edit .env locally/on the server. Set OVARA_ADMIN_PASSWORD to a unique,
+# long password; do not commit or share .env.
 docker compose up -d --build
 ```
 
-Open `http://<host>:8768`. Data persists in the `ovara-data` volume.
+The app is published only on `127.0.0.1:8768`; the Moviebox helper APIs are reachable only inside Docker. Put a TLS reverse proxy such as Nginx in front of it for public access. Data persists in the `ovara-data` volume. Do not expose ports 8768, 8000, or 8001 directly to the internet.
+
+### Ubuntu VPS with Namecheap DNS
+
+1. In Namecheap → **Domain List → Manage → Advanced DNS**, point the root (`@`) A record to your VPS IPv4 address and its AAAA record to the VPS IPv6 address if IPv6 is enabled. Point `www` to the root with a CNAME. Remove conflicting records. Wait for DNS to resolve before requesting a certificate.
+2. Connect to the VPS over SSH. Install Docker Engine with the Compose plugin, Nginx, and Certbot's Nginx plugin. In the firewall/security group, allow SSH and TCP 80/443 only; do not allow 8768/8000/8001.
+3. Clone this repository on the VPS, create `.env` from `.env.example`, and set a unique `OVARA_ADMIN_PASSWORD` there. Keep `.env` private. Then run `docker compose up -d --build`.
+4. After the DNS records point to the VPS, install [`deploy/nginx/ovaraplus-acme.conf`](deploy/nginx/ovaraplus-acme.conf) as `/etc/nginx/sites-available/ovaraplus`, enable it with a symlink in `/etc/nginx/sites-enabled/`, and disable the default site. Create `/var/www/certbot`, run `nginx -t`, and reload Nginx. This temporary config serves ACME challenges only and does not expose the app over plain HTTP.
+5. Issue a certificate with `certbot certonly --webroot -w /var/www/certbot -d ovaraplus.com -d www.ovaraplus.com`. Install the final [`deploy/nginx/ovaraplus.conf`](deploy/nginx/ovaraplus.conf) at the same Nginx path, run `nginx -t`, and reload. Verify both HTTPS hostnames and `certbot renew --dry-run`.
+6. Only after HTTPS is verified, set `NARDOPAY_WEBHOOK_URL` in the private `.env` to `https://ovaraplus.com/api/webhooks/nardopay`, restart with `docker compose up -d`, and configure/test the signed NardoPay webhook. Never share API keys or webhook secrets in chat or commit them.
+
+On a new deployment, the admin account is initialized from `OVARA_ADMIN_PASSWORD`; changing that environment variable later does not change credentials already stored in the database. Back up the `ovara-data` volume and verify a restore before relying on it.
+
+The public entry page offers Android TV, tablet, and phone APK downloads (when configured) and **Continue to web**, which opens the app at `/home`. The admin interface is available at `/admin` and still requires an authenticated admin account. Set each APK download to a public HTTPS URL in `config.js` as `apkDownloads.androidTv`, `apkDownloads.tablet`, and `apkDownloads.phone`; for Vercel builds, use `OVARA_APK_ANDROID_TV_URL`, `OVARA_APK_TABLET_URL`, and `OVARA_APK_PHONE_URL`. Until a URL is configured, that device option is marked as coming soon. This repository does not currently contain those APK builds.
 
 **Render (from GitHub):**
 
@@ -66,17 +83,30 @@ Set `PORT` (or `OVARA_PORT`) on PaaS hosts; the server binds to that port automa
 
 ## Catalog and app readiness
 
-The local catalog started with 92 live-TV entries, 0 movies, and 0 series. Counts are read from the database and shown in the navigation and Studio. The app uses supplied channel artwork, groups channels by country where metadata allows, and marks missing country metadata as unassigned rather than guessing. Studio can add entries and manage a title, type, country, artwork URL, published state, and up to 10 approved HTTPS links.
+The local database snapshot on 2026-12-13 contains 77,219 live, 19,941 movie, and 23,398 series rows. Counts are read from the database and shown in the navigation and Studio. Movie and series pages load the full local catalog using 30-item server pagination, rather than stopping at the first page. Movies and series expose curated genre filters. Studio can add entries and manage a title, type, country, artwork URL, published state, and up to 10 approved HTTPS links.
 
 Studio's **Sync catalog** imports the public IPTV-org playlist at `https://iptv-org.github.io/iptv/index.m3u`. It adds missing live channels without deleting or replacing existing catalog records. It deduplicates playlist variants using `tvg-id` and normalized channel title/country, stores up to 10 distinct stream URLs as server choices, and reports the number added and skipped. A downloaded snapshot contained 11,379 raw entries; the importer retained 11,205 unique usable channels after filtering malformed entries and collapsing duplicates. The count changes as the upstream playlist changes.
 
-The catalog grid renders 30 results initially and appends another 30 as you scroll; the manual **Load 30 more** button is available as a fallback. Search, country filters, and My List reset the rendered page.
+The catalog grid renders 30 results at a time with manual paging/load-more controls; the complete catalog remains accessible. Movie/series search prioritizes famous external matches and returns at most 30 results. On opening a title, the app requests optional IMDb rating/plot metadata; series expose season and episode selection when an episode guide is available.
+
+Movies and series show **New**, **Trending**, then **Recently Added** shelves, followed by the **Latest / genre-filtered catalog grid**. With `OVARA_TMDB_API_KEY`, TMDB Discover supplies current-year genre-filtered New results and previous-year Trending results. The final shelf sorts verified, playable local catalog entries by when Ovara+ added them, independently of release year. New rows get an `added_at` timestamp automatically; legacy rows without timestamps follow in database insertion order because their original add dates cannot be recovered. All local Movie and Series catalogs, genre filters, Recently Added, and search exclude titles released before 1985. Music compilations and DJ collaboration uploads are filtered from that grid. Regular browsing also requires a confident TMDB match, a real playback source, a rating of 6+, and at least 500 votes; Recently Added relaxes the rating/vote thresholds but retains the 1985 cutoff and requires a matched title, playable source, and non-Archive category. Studio's **Classify Movies & Series** action conservatively matches up to 500 playable catalog titles per run and stores TMDB genres, release year, rating, vote count, and popularity. Category filters use verified genre tags rather than title/description guesses. TMDB and TVMaze are metadata services, not playback sources, so metadata-only rows are not presented as playable titles. Trending is a popularity proxy, not verified viewership. OMDb may provide IMDb ratings and plots for matching titles; IMDb's official GraphQL API requires AWS Data Exchange access and is not an unrestricted public trending feed. Metadata listings do not imply playback rights or a working stream.
+
+Subscription plans are configured for four devices each. Device accounts are created automatically; the account page exposes pairing, connected-device/IP details, expiry countdown and renewal messaging. Device fingerprints are hashed before storage. NardoPay checkout offers weekly (2,999 TZS), monthly (9,999 TZS), and yearly (64,999 TZS) plans. Since NardoPay charges in the merchant account's configured currency, the current checkout expects TZS; renewals are manual.
 
 Movies and series can be imported through Studio by choosing a local JSON file (up to 10 MB), entering a manifest URL, or pasting JSON. A manifest can contain both `movies` and `series` arrays; entries inherit their type from the array unless they specify `type`/`content_type`. Supported fields include `id`, `title`/`name`, `category`/`genre`, `country`/`region`, `poster_url`/`poster`/`thumbnail`, `description`, and `servers`/`links`/`streams`. It also accepts `stream_url`, `embed_url`, `source_url`, or `url`. Imports add or update up to 5,000 entries, and category filters appear for Movies and Series. Imported posters use the same cached artwork endpoint and thumbnail cards as live channels.
 
 Poster URLs are fetched and cached by the server with a seven-day browser cache. Browser cards use lazy loading and asynchronous decoding to reduce initial page load. Poster, manifest, and stream URLs must be public HTTP/HTTPS URLs without embedded credentials.
 
-The web prototype is **not ready for a public APK release**. It still uses demo subscriptions and invoices, has no production payment/auth infrastructure, and the current catalog's distribution rights must be verified. Treat any Android wrapper as an internal UI/device test only until licensed catalog access, security, payments, support, and Android TV/phone behavior are validated.
+The web prototype is **not ready for a public APK release**. NardoPay checkout and signed webhook handling are implemented but have not been tested with live credentials or deployed behind production HTTPS. The app still needs production authentication/deployment hardening, and catalog distribution rights must be verified. Treat any Android wrapper as an internal UI/device test only until licensed catalog access, security, payments, support, and Android TV/phone behavior are validated.
+
+## NardoPay setup
+
+1. In [NardoPay API Keys](https://nardopay.com/docs/authentication), create an API key under **Dashboard → Developer Tools → API Keys**.
+2. Create or view the webhook signing secret under [Webhooks & verification](https://nardopay.com/docs/webhooks) → **Dashboard → Developer Tools → Webhooks**. This is separate from the API key.
+3. Set the NardoPay entries in the ignored `.env` file. Set `NARDOPAY_WEBHOOK_URL` to the public HTTPS address ending in `/api/webhooks/nardopay`; never paste either secret into the browser or chat.
+4. Restart the app, then test checkout and signed webhook delivery using NardoPay's sandbox/test event tools before enabling real payments.
+
+Checkout requests create fixed-price payment links and attach a random server-generated `metadata.order_id`. Subscription access is granted only for a valid HMAC-SHA256 webhook whose order reference, completed status, amount, and currency all match the stored order. Duplicate events are idempotent. Browser redirects do not grant access. The create-link endpoint does not document an idempotency key, so if a request times out, check the NardoPay dashboard before trying again.
 
 ## Legacy FGCODE setup
 
@@ -116,10 +146,10 @@ Channel playback for those existing entries resolves `/glasbi` and, when needed,
 
 - Only publish catalog entries and links you are authorized to distribute. Verify rights with the provider before exposing this app to anyone else.
 - A public playlist, a large raw entry count, or a working URL does not establish licensing, uniqueness, or uptime. The AIS7 URL previously tested is a single stream page, not a catalog fallback for unrelated channels.
-- Selecting a plan creates a demo subscription and invoice preview. No payment is processed and no email is sent.
+- The legacy `/api/demo/subscribe` route is disabled. Plan purchases use NardoPay checkout; access is not activated until a verified webhook arrives. Plans allow up to four paired devices.
 - Google and Apple sign-in are placeholders pending OAuth app credentials.
 - Sign-in offers a checked-by-default “Remember me” option for 30 days. It stores only a hash of the random session token in SQLite, never the password; signing out revokes the remembered session. Sessions without “Remember me” remain in-memory and expire after eight hours.
-- The server listens on all interfaces by default for LAN access. This prototype has no production TLS, durable session store, payment verification, email service, or deployment hardening; do not expose it to the internet. Set `OVARA_HOST=127.0.0.1` to restrict access to the host machine.
-- Channel artwork uses supplied logos without drawing title initials behind transparent images. Playback starts muted to satisfy browser autoplay rules, with a visible **Tap for sound** action after the player opens. Compatibility transcoding sends VP8 video and Vorbis audio through separate MediaSource buffers; multiplexed WebM timestamps from the provider caused Chromium to reject the combined stream. The player requires a source audio track and does not silently present video-only output as audio-enabled; streams without audio need another server or the clearly labeled muted fallback. A separate player plugin cannot add a missing audio track or repair malformed timestamps. HLS playback targets a slightly larger live buffer to reduce stalls; the app does not process payments or grant content rights.
+- The server listens on all interfaces by default for LAN access. This prototype still needs production TLS, a durable session store, email service, and deployment hardening; do not expose it to the internet. Set `OVARA_HOST=127.0.0.1` to restrict access to the host machine.
+- Channel artwork uses supplied logos without drawing title initials behind transparent images. Players request unmuted playback, but browsers can block audible autoplay until a user gesture; stream audio, codec, and uptime still depend on the authorized source. Compatibility transcoding sends VP8 video and Vorbis audio through separate MediaSource buffers. The player requires a source audio track and does not silently present video-only output as audio-enabled. HLS playback targets a slightly larger live buffer to reduce stalls; the app does not process payments or grant content rights.
 
 See [PROGRESS.md](PROGRESS.md) for implementation status and the model handoff log.
