@@ -1,21 +1,21 @@
-# StreamX in Cursor chat
+# MCP in Cursor chat (this project)
 
-The **StreamX** MCP server exposes movie/TV search, metadata, scores, and streaming tools to this project's Cursor agent.
+## Venice AI (`venice`)
 
-## Use in chat
+Official [@veniceai/mcp-server](https://www.npmjs.com/package/@veniceai/mcp-server) — chat, image, video, audio, models, and more (45 tools).
 
-1. Open **Cursor Settings → MCP** and confirm `streamx` and `vercel` are listed (from `.cursor/mcp.json`).
-2. Click **Needs login** on **vercel** once to authorize deploy/logs in chat.
-3. Ask things like: *Search StreamX for Dune*, *Get scores for tt0133093*, *Trending movies on StreamX*.
+1. Copy [`.env.example`](../.env.example) → **`.env`** and set **`VENICE_API_KEY`** from [venice.ai/settings/api](https://venice.ai/settings/api).
+2. **Cursor → Settings → MCP** → reload servers. You should see **`venice`** enabled (no Vercel login).
+3. In chat, ask the agent to use Venice tools, e.g. *“Use Venice chat to …”* or *“List Venice models”*.
 
-## Point at your own API (`ovara` on Vercel)
+The launcher [`run-venice-mcp.sh`](run-venice-mcp.sh) reads `.env` so the key is **not** stored in `mcp.json`.
 
-When your Vercel project **`ovara`** is public (turn off **Deployment Protection** if you use SSO), set:
+Optional env (in `.env`): `VENICE_MODEL` / `VENICE_DEFAULT_CHAT_MODEL`, `VENICE_BASE_URL`.
 
-```json
-"STREAMX_API_BASE": "https://your-ovara-deployment.vercel.app"
-```
+CLI without MCP: `python3 venice_chat.py` or `python3 venice_client.py` (requires `pip install openai`).
 
-in `.cursor/mcp.json`, then reload MCP in Cursor.
+Docs: [Venice MCP](https://docs.venice.ai/guides/integrations/venice-mcp) · [Cursor + Venice](https://docs.venice.ai/guides/integrations/cursor)
 
-Hosted default (no keys): `https://api.streamx.qzz.io`
+## StreamX (`streamx`)
+
+Movie/TV metadata API tools. Default host: `https://api.streamx.qzz.io`. Override `STREAMX_API_BASE` in `.cursor/mcp.json` if you self-host StreamX.

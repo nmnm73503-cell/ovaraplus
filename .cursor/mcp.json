@@ -2,13 +2,14 @@
   "mcpServers": {
     "streamx": {
       "command": "node",
-      "args": ["/home/mohamad443/Videos/Ovara +/mcp/server.mjs"],
+      "args": ["mcp/server.mjs"],
       "env": {
         "STREAMX_API_BASE": "https://api.streamx.qzz.io"
       }
     },
-    "vercel": {
-      "url": "https://mcp.vercel.com"
+    "venice": {
+      "command": "bash",
+      "args": ["mcp/run-venice-mcp.sh"]
     }
   }
 }

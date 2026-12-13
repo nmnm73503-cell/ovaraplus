@@ -1,5 +1,9 @@
 # Ovara+ Prototype
 
+## Venice AI & StreamX in this chat (Cursor MCP)
+
+**Venice AI** is the main agent integration: add **`VENICE_API_KEY`** to **`.env`** (see [`.env.example`](.env.example)), reload MCP in **Cursor Settings**, then use Venice tools from chat. **StreamX** adds movie/TV metadata tools. Setup: [`.cursor/mcp.json`](.cursor/mcp.json) · [`mcp/README.md`](mcp/README.md).
+
 ## One-click deploy (GitHub)
 
 Use two GitHub **Deploy** flows: API first, then the web UI.
