@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <defs>
+    <linearGradient id="ring" x1="25" y1="8" x2="95" y2="112" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".38" stop-color="#b9d8ff"/>
+      <stop offset=".7" stop-color="#1679ff"/>
+      <stop offset="1" stop-color="#00f0e2"/>
+    </linearGradient>
+    <filter id="glow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feComposite in="SourceGraphic" in2="blur" operator="over"/>
+    </filter>
+  </defs>
+  <circle cx="60" cy="60" r="48" stroke="url(#ring)" stroke-width="11" filter="url(#glow)"/>
+</svg>

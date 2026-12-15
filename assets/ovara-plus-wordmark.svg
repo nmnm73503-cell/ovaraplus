@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 180" fill="none">
+  <defs>
+    <linearGradient id="letters" x1="0" y1="20" x2="0" y2="125" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".5" stop-color="#b9d8ff"/>
+      <stop offset="1" stop-color="#1679ff"/>
+    </linearGradient>
+    <linearGradient id="plus" x1="525" y1="103" x2="580" y2="156" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#14fff1"/>
+      <stop offset=".56" stop-color="#00c9ff"/>
+      <stop offset="1" stop-color="#1683ff"/>
+    </linearGradient>
+    <linearGradient id="underline" x1="30" y1="0" x2="533" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#14fff1" stop-opacity="0"/>
+      <stop offset=".35" stop-color="#14fff1" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#14fff1"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-50%" width="140%" height="200%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feComposite in="SourceGraphic" in2="blur" operator="over"/>
+    </filter>
+  </defs>
+  <g stroke="url(#letters)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
+    <ellipse cx="70" cy="67" rx="48" ry="48"/>
+    <path d="M137 24l42 86 42-86M232 110l41-86 41 86m-65-32h48M338 110V24h42c31 0 31 44 0 44h-42m35 0 44 42M432 110l41-86 41 86m-65-32h48"/>
+  </g>
+  <path d="M30 123h503v14H30z" fill="url(#underline)" filter="url(#glow)"/>
+  <path d="M545 104h14v19h19v14h-19v19h-14v-19h-19v-14h19z"
+        fill="url(#plus)" stroke="#d7fffc" stroke-width="1.5" stroke-linejoin="round" filter="url(#glow)"/>
+</svg>

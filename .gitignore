@@ -14,7 +14,15 @@ NP.env
 
 # Vercel build output
 public/
+catalog-tags/*.jsonl
 
 # OS / editor
 .DS_Store
 *.swp
+# Runtime logs and artifacts
+*.log
+*.pid
+ovara.sqlite3-shm
+ovara.sqlite3-wal
+.release-upload.tgz
+.cursor/debug-*.log

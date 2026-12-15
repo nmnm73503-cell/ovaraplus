@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Ovara TVmaze series metadata
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker exec ovara-ovaraplus-1 python /app/enrich_tvmaze_catalog.py --database /data/ovara.sqlite3 --apply
+TimeoutStartSec=1800

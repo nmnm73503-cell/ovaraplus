@@ -1,4 +1,5 @@
 """Conservative title matching and genre normalization for TMDB VOD metadata."""
+import json
 import re
 import unicodedata
 from difflib import SequenceMatcher
@@ -48,6 +49,62 @@ SERIES_GENRE_ALIASES = {
     10759: ("Action", "Adventure"),
     10765: ("Fantasy", "Science-Fiction"),
 }
+
+CINEMETA_GENRES = {
+    "Action", "Adult", "Adventure", "Animation", "Anime", "Biography", "Children",
+    "Comedy", "Crime", "Cult", "Documentary", "Drama", "Espionage", "Family",
+    "Fantasy", "Film-Noir", "Food", "Game-Show", "History", "Horror", "Legal",
+    "Medical", "Music", "Musical", "Mystery", "Nature", "News", "Reality",
+    "Romance", "Sci-Fi", "Science-Fiction", "Short", "Sport", "Sports",
+    "Supernatural", "Talk", "Thriller", "Travel", "War", "Western",
+}
+
+TVMAZE_GENRES = {
+    "Action", "Adult", "Adventure", "Anime", "Children", "Comedy", "Crime", "DIY",
+    "Drama", "Espionage", "Family", "Fantasy", "Food", "History", "Horror", "Legal",
+    "Medical", "Music", "Mystery", "Nature", "Romance", "Science-Fiction", "Sports",
+    "Supernatural", "Thriller", "Travel", "War", "Western",
+}
+
+
+def verified_genre_tags(row):
+    """Expose source-attributed genres only for verified metadata."""
+    source = row.get("metadata_source")
+    if row.get("metadata_status") != "verified":
+        return []
+    if source == "tmdb" and row.get("tmdb_id"):
+        allowed = set(MOVIE_GENRES.values()) if row.get("content_type") == "movie" else (
+            set(SERIES_GENRES.values()) | {tag for aliases in SERIES_GENRE_ALIASES.values() for tag in aliases}
+            if row.get("content_type") == "series" else set()
+        )
+    elif (
+        source == "wikidata" and row.get("content_type") == "movie"
+        and isinstance(row.get("metadata_match_score"), (int, float))
+        and 0.99 <= row["metadata_match_score"] <= 1.0
+    ):
+        allowed = set(MOVIE_GENRES.values())
+    elif source == "tvmaze" and row.get("content_type") == "series" and re.fullmatch(
+        r"vod-tvmaze-\d+", str(row.get("id") or "")
+    ):
+        allowed = TVMAZE_GENRES
+    elif source == "cinemeta" and re.fullmatch(r"vod-imdb-tt\d+", str(row.get("id") or "")):
+        allowed = CINEMETA_GENRES
+    else:
+        return []
+    try:
+        genres = json.loads(row.get("genres_json") or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(genres, list):
+        return []
+    tags = []
+    seen = set()
+    for genre in genres:
+        if not isinstance(genre, str) or genre not in allowed or genre in seen:
+            continue
+        seen.add(genre)
+        tags.append({"category": "genre", "value": genre, "source": source})
+    return tags
 
 
 def normalize_title(value):

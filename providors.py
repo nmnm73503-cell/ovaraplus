@@ -656,7 +656,8 @@ def lookup_detail_path(subject_id, base, host=None, title=None):
     return ""
 
 
-def resolve(subject_id, se=0, ep=0, api_base=None, detail=None, host=None, title=None):
+def resolve(subject_id, se=0, ep=0, api_base=None, detail=None, host=None, title=None,
+            strict_episode=False):
     bases = _api_bases()
     if not bases:
         raise ValueError("OVARA_MOVIEBOX_API is not set.")
@@ -695,6 +696,14 @@ def resolve(subject_id, se=0, ep=0, api_base=None, detail=None, host=None, title
             errors.append(str(error))
     if payload is None:
         raise ValueError(errors[-1] if errors else "MovieBox wrapper unreachable.")
+    if strict_episode:
+        try:
+            resolved_se = int(payload["se"])
+            resolved_ep = int(payload["ep"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("MovieBox did not confirm the requested episode.") from None
+        if payload.get("fell_back_to_movie") or (resolved_se, resolved_ep) != (params["se"], params["ep"]):
+            raise ValueError("MovieBox returned a different episode than requested.")
     servers = []
 
     def add(value):
@@ -864,6 +873,22 @@ def resolve_catalog_server(server, fallback_title=""):
         return servers
     if provider == "archive":
         return resolve_archive(server.get("ref"))
+    if provider == "embed":
+        ref = str(server.get("ref") or "").strip()
+        host = str(server.get("host") or "").strip()
+        if not ref or not host:
+            raise ValueError("Embed server is missing its id or host.")
+        try:
+            season = int(server.get("se") or 0)
+            episode = int(server.get("ep") or 0)
+        except (TypeError, ValueError):
+            season = episode = 0
+        kind = "series" if season or episode else "movie"
+        url = str(server.get("url") or "").strip()
+        if not url:
+            from vod_catalog import embed_url
+            url = embed_url(host, ref, kind, season, episode)
+        return [{"name": server.get("name") or "Embed", "url": url}]
     if provider == "omdb":
         title = str(server.get("title") or fallback_title or "").strip()
         year = str(server.get("year") or "")[:4]

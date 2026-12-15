@@ -49,6 +49,40 @@ FREE_TV_COUNTRY_PLAYLIST_IDS = (
     "russia",
     "ukraine",
     "greece",
+    "hungary",
+    "unitedkingdom",
+)
+
+# Pluto TV country playlists. Stream URLs carry a dead `jwt=******` placeholder and are
+# rewritten to https://jmp2.uk/plu-<channel-id>.m3u8, which 302s to a freshly signed URL.
+_PLUTO_BASE = "https://raw.githubusercontent.com/OwnerPlugins/pluto-tv-m3u/main/pluto-live-"
+PLUTO_COUNTRY_CODES = (
+    "US", "GB", "CA", "DE", "FR", "ES", "IT", "BR", "MX", "AR", "CL", "CO", "PE", "VE",
+    "UY", "PY", "BO", "EC", "CR", "DO", "GT", "HN", "NI", "PA", "SV", "AT", "CH", "SE",
+    "NO", "DK", "AU",
+)
+
+# Extra community playlists, each validated to return live channels.
+DEFAULT_IPTV_COMMUNITY_PLAYLISTS = (
+    "https://raw.githubusercontent.com/LITUATUI/M3UPT/main/M3U/M3UPT.m3u",
+    "https://raw.githubusercontent.com/CCSH/IPTV/main/live_lite.m3u",
+    "https://raw.githubusercontent.com/xN1ckuz/OpenIPTVItaly/main/OpenIPTVItaly.m3u",
+    "https://raw.githubusercontent.com/josxha/german-tv-m3u/main/german-tv.m3u",
+    "https://raw.githubusercontent.com/Zaman-Topu/Ip-tv-Collection/main/FINAL_IPTV_ACTIVE.m3u",
+    "https://raw.githubusercontent.com/ngrch/iptv/main/ru.m3u",
+    "https://raw.githubusercontent.com/akiralereal/iptv/main/IPTV.m3u",
+    "https://raw.githubusercontent.com/akiralereal/iptv/main/IPTV-overseas.m3u",
+)
+
+# iptv-org per-country stream files (raw repo, higher yield than the aggregated index).
+IPTV_ORG_STREAM_COUNTRIES = (
+    "it", "es", "mx", "ar", "tr", "pl", "nl", "ru", "cn", "co", "pe", "cl", "ro", "id",
+    "ua", "vn", "ca", "pk", "ve", "kr", "th", "gr", "il", "pt", "ng", "be", "au", "at",
+    "ch", "fi", "ir", "jp", "za", "dk", "no", "se", "ie", "ph", "my",
+)
+
+IPTV_ORG_CATEGORY_SLUGS = (
+    "news", "movies", "sports", "music", "kids", "documentary", "entertainment",
 )
 
 # Optional GitHub M3U files that are mostly internet radio (merged into Radio tab).
@@ -88,6 +122,16 @@ def iptv_playlist_urls():
     if os.environ.get("OVARA_FREE_TV_COUNTRY_PLAYLISTS", "1").strip() not in ("0", "false", "off"):
         for country_id in FREE_TV_COUNTRY_PLAYLIST_IDS:
             urls.append(f"{_FREE_TV_BASE}/playlist_{country_id}.m3u8")
+    if os.environ.get("OVARA_PLUTO_PLAYLISTS", "1").strip() not in ("0", "false", "off"):
+        for code in PLUTO_COUNTRY_CODES:
+            urls.append(f"{_PLUTO_BASE}{code}.m3u")
+    if os.environ.get("OVARA_COMMUNITY_PLAYLISTS", "1").strip() not in ("0", "false", "off"):
+        urls.extend(DEFAULT_IPTV_COMMUNITY_PLAYLISTS)
+    if os.environ.get("OVARA_IPTV_ORG_COUNTRY_PLAYLISTS", "1").strip() not in ("0", "false", "off"):
+        for code in IPTV_ORG_STREAM_COUNTRIES:
+            urls.append(f"https://raw.githubusercontent.com/iptv-org/iptv/master/streams/{code}.m3u")
+        for slug in IPTV_ORG_CATEGORY_SLUGS:
+            urls.append(f"https://iptv-org.github.io/iptv/categories/{slug}.m3u")
     return _dedupe(urls)
 
 

@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import socket
+import smtplib
 import subprocess
 import threading
 import base64
@@ -14,6 +15,7 @@ import select
 import tempfile
 import sys
 import time
+import traceback
 from contextlib import closing
 import urllib.error
 import urllib.request
@@ -21,6 +23,7 @@ import ssl
 import ipaddress
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,12 +35,15 @@ import country_data
 import m3u_radio
 import providors as providers
 import vod_bulk
+import vod_catalog
 import recommendations as movie_recommendations
 import omdb_browse
 import pricing
+import playback_sessions
 import i18n as ui_i18n
 import famous_search
 import radio_browser
+import playlist_refresh
 
 
 ROOT = Path(__file__).resolve().parent
@@ -50,8 +56,15 @@ def _agent_debug_log(*_args, **_kwargs):
 DATA_DIR = Path(os.environ.get("OVARA_DATA_DIR", str(ROOT)))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE = DATA_DIR / "ovara.sqlite3"
+# Some radio CDNs (zeno.fm / surfernetwork) answer 401 to a bare "Mozilla/5.0"
+# but 302 to a full browser UA, so always send a complete one.
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 SESSIONS = {}
 VOD_METADATA_SYNC_LOCK = threading.Lock()
+VOD_CATALOG_SYNC_LOCK = threading.Lock()
 MEDIA_SOURCES = {}
 ARTWORK_CACHE = DATA_DIR / ".cache" / "artwork"
 ARTWORK_CACHE.mkdir(parents=True, exist_ok=True)
@@ -82,12 +95,60 @@ NARDOPAY_CREATE_PAYMENT_LINK_URL = os.environ.get(
 ).strip()
 NARDOPAY_WEBHOOK_SECRET = os.environ.get("NARDOPAY_WEBHOOK_SECRET", "").strip()
 NARDOPAY_WEBHOOK_URL = os.environ.get("NARDOPAY_WEBHOOK_URL", "").strip()
+SMTP_USER = os.environ.get("OVARA_SMTP_USER", "").strip()
+SMTP_PASSWORD = os.environ.get("OVARA_SMTP_PASSWORD", "").strip()
+# Defaults keep the historical Gmail behaviour; set these to move off Google.
+SMTP_HOST = os.environ.get("OVARA_SMTP_HOST", "smtp.gmail.com").strip()
+SMTP_PORT = int(os.environ.get("OVARA_SMTP_PORT", "587") or 587)
+# "starttls" (587), "ssl" (465) or "plain" (self-hosted relay on localhost).
+SMTP_SECURITY = os.environ.get("OVARA_SMTP_SECURITY", "starttls").strip().lower()
+SMTP_FROM = os.environ.get("OVARA_SMTP_FROM", "").strip()
+PUBLIC_URL = os.environ.get("OVARA_PUBLIC_URL", "").strip().rstrip("/")
+
+# Self-hosted BTCPay Server. Crypto-only rail: no custodian, no KYC.
+BTCPAY_URL = os.environ.get("OVARA_BTCPAY_URL", "").strip().rstrip("/")
+BTCPAY_STORE_ID = os.environ.get("OVARA_BTCPAY_STORE_ID", "").strip()
+BTCPAY_API_KEY = os.environ.get("OVARA_BTCPAY_API_KEY", "").strip()
+BTCPAY_WEBHOOK_SECRET = os.environ.get("OVARA_BTCPAY_WEBHOOK_SECRET", "").strip()
+# BTCPay settles in the store currency; orders are priced in TZS, so the
+# invoice is created in TZS and BTCPay quotes the BTC/XMR amount itself.
+BTCPAY_INVOICE_CURRENCY = os.environ.get("OVARA_BTCPAY_INVOICE_CURRENCY", "TZS").strip().upper()
+# Comma-separated rails offered at checkout. NardoPay is card, BTCPay is crypto.
+PAYMENT_RAILS = [
+    rail.strip().lower()
+    for rail in os.environ.get("OVARA_PAYMENT_RAILS", "btcpay,nardopay").split(",")
+    if rail.strip()
+]
 PLANS = pricing.SUBSCRIPTION_PLANS
 ALLOWED_EMBED_HOSTS = {
     host.strip().lower()
-    for host in os.environ.get("OVARA_EMBED_HOSTS", "player.example.com").split(",")
+    for host in os.environ.get(
+        "OVARA_EMBED_HOSTS", "player.example.com,vidsrc.to,vidfast.vc,www.2embed.cc,vidlink.pro"
+    ).split(",")
     if host.strip()
 }
+# Strict CSP. Everything the page needs is same-origin: fonts, hls.js, hero,
+# posters (proxied through /api/artwork) and the API. The only exceptions are
+# blob: for the MSE object URL and hls.js's worker, and the embed iframes.
+# 'unsafe-inline' is absent on purpose — there is no inline script or style.
+CSP_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "font-src 'self'",
+    "img-src 'self' data:",
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
+    "connect-src 'self'",
+    "frame-src 'self' https:",
+    "form-action 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+])
+# Access-log IP trail. Off means the log keeps the request line but not the
+# visitor address; the DB still records it per device.
+LOG_CLIENT_IP = os.environ.get("OVARA_LOG_CLIENT_IP", "1").strip() not in ("0", "false", "no")
 FGCODE_CODE = os.environ.get("FGCODE_CODE", "202122").strip()
 FGCODE_API_URL = os.environ.get(
     "FGCODE_API_URL",
@@ -112,7 +173,10 @@ RADIO_BROWSER_SYNC_ON_START = os.environ.get("OVARA_RADIO_BROWSER_SYNC_ON_START"
 RADIO_BROWSER_SYNC_ON_DEPLOY = os.environ.get("OVARA_RADIO_BROWSER_SYNC_ON_DEPLOY", "1").strip() != "0"
 VOD_BULK_SYNC_ON_DEPLOY = os.environ.get("OVARA_VOD_BULK_SYNC_ON_DEPLOY", "0").strip() not in ("0", "false", "off")
 VOD_BULK_SYNC_ON_START = os.environ.get("OVARA_VOD_BULK_SYNC_ON_START", "0").strip() not in ("0", "false", "off")
+VOD_CATALOG_SYNC_ON_START = os.environ.get("OVARA_VOD_CATALOG_SYNC_ON_START", "1").strip() not in ("0", "false", "off")
+VOD_CATALOG_REFRESH_MINUTES = int(os.environ.get("OVARA_VOD_CATALOG_REFRESH_MINUTES", "180"))
 VOD_PAGINATION_THRESHOLD = int(os.environ.get("OVARA_VOD_PAGINATION_THRESHOLD", "500"))
+TRANSCODE_QUALITY_HEIGHTS = (1080, 720, 480, 360)
 AUTO_SYNC_ON_DEPLOY = os.environ.get("OVARA_AUTO_SYNC_ON_DEPLOY", "1").strip() != "0"
 DEMO_MODE = os.environ.get("OVARA_DEMO_MODE", "1").strip() != "0"
 DEPLOY_MANIFEST_PATH = os.environ.get("OVARA_DEPLOY_MANIFEST_PATH", "catalog/deploy-manifest.json").strip()
@@ -666,10 +730,22 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def connect_db():
-    connection = sqlite3.connect(DATABASE, timeout=120)
+def connect_db(timeout=120):
+    connection = sqlite3.connect(DATABASE, timeout=timeout)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
+    # Switching journal mode needs a brief exclusive lock and fails fast with
+    # SQLITE_BUSY instead of honouring the busy timeout, so retry it here.
+    attempts = 8 if timeout >= 30 else 3
+    for attempt in range(attempts):
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower() and "busy" not in str(error).lower():
+                raise
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.25 * (attempt + 1))
     connection.execute("PRAGMA synchronous=NORMAL")
     return connection
 
@@ -701,6 +777,9 @@ def verify_nardopay_signature(raw_body, signature, secret):
     return hmac.compare_digest(expected, signature.lower())
 
 
+REFERRAL_BONUS_DAYS = {"weekly": 7, "monthly": 14, "semiannual": 21, "yearly": 30}
+
+
 def apply_nardopay_event(event):
     event_type = str(event.get("event") or "")
     if event_type not in {"payment.completed", "subscription.renewed", "payment.failed"}:
@@ -712,6 +791,7 @@ def apply_nardopay_event(event):
         raise ValueError("Webhook is missing its transaction or order reference.")
 
     with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         if db.execute(
             "SELECT 1 FROM nardopay_events WHERE transaction_id = ? AND event = ?",
             (transaction_id, event_type),
@@ -735,50 +815,197 @@ def apply_nardopay_event(event):
             received_amount = Decimal(str(event.get("amount")))
         except (InvalidOperation, TypeError, ValueError):
             raise ValueError("Webhook amount is invalid.") from None
-        if not received_amount.is_finite() or received_amount != Decimal(order["amount"]):
+        if not received_amount.is_finite() or received_amount != Decimal(str(order["amount"])):
             raise ValueError("Webhook amount does not match the payment order.")
+        if str(event.get("status") or "").lower() != "completed":
+            raise ValueError("Payment completion event has not been confirmed as completed.")
 
         db.execute(
             "INSERT INTO nardopay_events (transaction_id, event, order_id, received_at) VALUES (?, ?, ?, ?)",
             (transaction_id, event_type, order_id, now_iso()),
         )
-        if str(event.get("status") or "").lower() != "completed":
-            return "recorded"
         if order["status"] != "pending":
             return "recorded"
 
-        plan = PLANS.get(order["plan_key"])
-        if not plan:
-            raise ValueError("Payment order has an unknown subscription plan.")
-        started = datetime.now(timezone.utc)
-        previous = db.execute(
-            "SELECT expires_at FROM subscriptions WHERE user_id = ? AND status = 'active' ORDER BY expires_at DESC LIMIT 1",
-            (order["user_id"],),
+        _grant_subscription(db, order, order_id, transaction_id)
+    return "processed"
+
+
+def _grant_subscription(db, order, order_id, transaction_id):
+    plan = PLANS.get(order["plan_key"])
+    if not plan:
+        raise ValueError("Payment order has an unknown subscription plan.")
+    started = datetime.now(timezone.utc)
+    previous = db.execute(
+        "SELECT expires_at FROM subscriptions WHERE user_id = ? AND status = 'active' ORDER BY expires_at DESC LIMIT 1",
+        (order["user_id"],),
+    ).fetchone()
+    if previous:
+        previous_expiry = datetime.fromisoformat(previous["expires_at"])
+        if previous_expiry > started:
+            started = previous_expiry
+    expires = started + timedelta(days=plan["days"]) if "days" in plan else add_months(started, plan["months"])
+    referral = db.execute(
+        """SELECT referrer_id FROM referrals WHERE referred_id = ? AND rewarded_order_id IS NULL""",
+        (order["user_id"],),
+    ).fetchone()
+    previous_paid = db.execute(
+        "SELECT 1 FROM payment_orders WHERE user_id = ? AND status = 'completed' LIMIT 1",
+        (order["user_id"],),
+    ).fetchone()
+    if referral and not previous_paid:
+        bonus = timedelta(days=REFERRAL_BONUS_DAYS[order["plan_key"]])
+        expires += bonus
+        referrer_sub = db.execute(
+            """SELECT id, expires_at, pairing_code FROM subscriptions
+               WHERE user_id = ? AND status = 'active' ORDER BY expires_at DESC LIMIT 1""",
+            (referral["referrer_id"],),
         ).fetchone()
-        if previous:
-            previous_expiry = datetime.fromisoformat(previous["expires_at"])
-            if previous_expiry > started:
-                started = previous_expiry
-        expires = started + timedelta(days=plan["days"]) if "days" in plan else add_months(started, plan["months"])
+        now = datetime.now(timezone.utc)
+        if referrer_sub and datetime.fromisoformat(referrer_sub["expires_at"]) > now:
+            referrer_expiry = datetime.fromisoformat(referrer_sub["expires_at"]) + bonus
+            db.execute(
+                "UPDATE subscriptions SET expires_at = ? WHERE id = ?",
+                (referrer_expiry.isoformat(timespec="seconds"), referrer_sub["id"]),
+            )
+        else:
+            db.execute(
+                """INSERT INTO subscriptions
+                   (user_id, plan_key, started_at, expires_at, status, pairing_code, seats)
+                   VALUES (?, ?, ?, ?, 'active', ?, 4)""",
+                (referral["referrer_id"], order["plan_key"], now.isoformat(timespec="seconds"),
+                 (now + bonus).isoformat(timespec="seconds"), new_pairing_code()),
+            )
         db.execute(
-            """INSERT INTO subscriptions
-               (user_id, plan_key, started_at, expires_at, status, pairing_code, seats)
-               VALUES (?, ?, ?, ?, 'active', ?, ?)""",
-            (
-                order["user_id"],
-                order["plan_key"],
-                now_iso(),
-                expires.isoformat(timespec="seconds"),
-                new_pairing_code(),
-                plan["seats"],
-            ),
+            "UPDATE referrals SET rewarded_order_id = ?, rewarded_at = ? WHERE referred_id = ?",
+            (order_id, now_iso(), order["user_id"]),
         )
+    db.execute(
+        """INSERT INTO subscriptions
+           (user_id, plan_key, started_at, expires_at, status, pairing_code, seats)
+           VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+        (
+            order["user_id"],
+            order["plan_key"],
+            now_iso(),
+            expires.isoformat(timespec="seconds"),
+            new_pairing_code(),
+            plan["seats"],
+        ),
+    )
+    db.execute(
+        """UPDATE payment_orders
+           SET status = 'completed', provider_transaction_id = ?, paid_at = ?
+           WHERE id = ?""",
+        (transaction_id, now_iso(), order_id),
+    )
+
+
+def verify_btcpay_signature(raw_body, signature, secret):
+    """BTCPay sends `BTCPay-Sig: sha256=<hex>` over the exact raw body."""
+    if not secret or not isinstance(signature, str):
+        return False
+    algorithm, _, digest = signature.partition("=")
+    if algorithm.strip().lower() != "sha256" or not re.fullmatch(r"[a-f0-9]{64}", digest, re.IGNORECASE):
+        return False
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, digest.lower())
+
+
+def btcpay_configured():
+    return bool(
+        BTCPAY_URL
+        and BTCPAY_STORE_ID
+        and BTCPAY_API_KEY
+        and BTCPAY_WEBHOOK_SECRET
+        and valid_public_url(BTCPAY_URL, allowed_schemes=("https",))
+    )
+
+
+def nardopay_configured():
+    return bool(
+        NARDOPAY_API_KEY
+        and NARDOPAY_API_KEY != "YOUR_API_KEY_HERE"
+        and NARDOPAY_WEBHOOK_SECRET
+        and NARDOPAY_WEBHOOK_SECRET != "YOUR_WEBHOOK_SIGNING_SECRET_HERE"
+    )
+
+
+def enabled_payment_rails():
+    """Rails that are both switched on and fully configured."""
+    available = {"btcpay": btcpay_configured(), "nardopay": nardopay_configured()}
+    return [rail for rail in PAYMENT_RAILS if available.get(rail)]
+
+
+def create_btcpay_invoice(order_id, plan_key, plan, redirect_url):
+    """Create a BTCPay invoice and return (invoice_id, checkout_link)."""
+    payload = {
+        "amount": str(plan["checkout_amount"]),
+        "currency": BTCPAY_INVOICE_CURRENCY,
+        "metadata": {"order_id": order_id, "plan_key": plan_key},
+    }
+    if redirect_url:
+        payload["checkout"] = {"redirectURL": redirect_url, "redirectAutomatically": True}
+    request = urllib.request.Request(
+        f"{BTCPAY_URL}/api/v1/stores/{BTCPAY_STORE_ID}/invoices",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"token {BTCPAY_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        invoice = json.loads(response.read(65536))
+    if not isinstance(invoice, dict):
+        raise ValueError("BTCPay returned an unreadable invoice.")
+    invoice_id = str(invoice.get("id") or "").strip()
+    checkout_link = str(invoice.get("checkoutLink") or "").strip()
+    if not invoice_id or not valid_public_url(checkout_link, allowed_schemes=("https",)):
+        raise ValueError("BTCPay returned an invalid invoice.")
+    return invoice_id, checkout_link
+
+
+def apply_btcpay_event(event):
+    """Handle an InvoiceSettled/InvoiceExpired webhook. Returns an outcome string."""
+    event_type = str(event.get("type") or "").strip()
+    invoice_id = str(event.get("invoiceId") or "").strip()
+    if not invoice_id:
+        raise ValueError("Webhook is missing an invoice id.")
+    store_id = str(event.get("storeId") or "").strip()
+    if store_id and BTCPAY_STORE_ID and store_id != BTCPAY_STORE_ID:
+        raise ValueError("Webhook belongs to a different BTCPay store.")
+    if event_type not in {"InvoiceSettled", "InvoiceProcessing", "InvoiceExpired", "InvoiceInvalid"}:
+        return "ignored"
+    with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(
+            "SELECT 1 FROM btcpay_events WHERE invoice_id = ? AND event = ?",
+            (invoice_id, event_type),
+        ).fetchone():
+            return "duplicate"
+        order = db.execute(
+            "SELECT * FROM payment_orders WHERE provider_link_id = ? AND provider = 'btcpay'",
+            (invoice_id,),
+        ).fetchone()
+        if not order:
+            raise ValueError("Webhook references an unknown payment order.")
+        order_id = order["id"]
         db.execute(
-            """UPDATE payment_orders
-               SET status = 'completed', provider_transaction_id = ?, paid_at = ?
-               WHERE id = ?""",
-            (transaction_id, now_iso(), order_id),
+            "INSERT INTO btcpay_events (invoice_id, event, order_id, received_at) VALUES (?, ?, ?, ?)",
+            (invoice_id, event_type, order_id, now_iso()),
         )
+        if event_type in {"InvoiceExpired", "InvoiceInvalid"}:
+            if order["status"] != "completed":
+                db.execute("UPDATE payment_orders SET status = 'failed' WHERE id = ?", (order_id,))
+            return "recorded"
+        if event_type == "InvoiceProcessing":
+            if order["status"] == "pending":
+                db.execute("UPDATE payment_orders SET status = 'processing' WHERE id = ?", (order_id,))
+            return "recorded"
+        if order["status"] == "completed":
+            return "duplicate"
+        _grant_subscription(db, order, order_id, invoice_id)
     return "processed"
 
 
@@ -829,6 +1056,18 @@ def initialize_db():
                 description TEXT NOT NULL,
                 servers_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS tvmaze_metadata (
+                tvmaze_id INTEGER PRIMARY KEY,
+                premiered TEXT NOT NULL,
+                genres_json TEXT NOT NULL,
+                imdb_id TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wikidata_movie_metadata (
+                content_id TEXT PRIMARY KEY, title TEXT NOT NULL, release_year INTEGER NOT NULL,
+                status TEXT NOT NULL, wikidata_id TEXT NOT NULL, imdb_id TEXT NOT NULL,
+                source_genres_json TEXT NOT NULL, genres_json TEXT NOT NULL, checked_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS subscriptions (
                 id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id),
@@ -844,6 +1083,7 @@ def initialize_db():
                 amount INTEGER NOT NULL,
                 currency TEXT NOT NULL,
                 status TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'nardopay',
                 provider_link_id TEXT,
                 checkout_url TEXT,
                 provider_transaction_id TEXT,
@@ -856,6 +1096,28 @@ def initialize_db():
                 order_id TEXT NOT NULL,
                 received_at TEXT NOT NULL,
                 PRIMARY KEY (transaction_id, event)
+            );
+            CREATE TABLE IF NOT EXISTS btcpay_events (
+                invoice_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (invoice_id, event)
+            );
+            CREATE TABLE IF NOT EXISTS referrals (
+                referred_id INTEGER PRIMARY KEY REFERENCES users(id),
+                referrer_id INTEGER NOT NULL REFERENCES users(id),
+                rewarded_order_id TEXT UNIQUE REFERENCES payment_orders(id),
+                rewarded_at TEXT,
+                CHECK (referred_id != referrer_id)
+            );
+            CREATE TABLE IF NOT EXISTS referral_codes (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id),
+                code TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS pending_referrals (
+                email TEXT PRIMARY KEY,
+                referrer_id INTEGER NOT NULL REFERENCES users(id)
             );
             CREATE TABLE IF NOT EXISTS invoices (
                 id INTEGER PRIMARY KEY,
@@ -879,6 +1141,37 @@ def initialize_db():
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 expires_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS password_resets (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at REAL NOT NULL,
+                requested_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS password_reset_requests (
+                id INTEGER PRIMARY KEY,
+                email_hash TEXT NOT NULL,
+                requested_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS password_reset_requests_time ON password_reset_requests(requested_at);
+            CREATE TABLE IF NOT EXISTS pending_registrations (
+                email TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                code_hash TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS registration_requests (
+                id INTEGER PRIMARY KEY,
+                email_hash TEXT NOT NULL,
+                requested_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS registration_requests_time ON registration_requests(requested_at);
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                id INTEGER PRIMARY KEY,
+                identity_hash TEXT NOT NULL,
+                attempted_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS login_attempts_time ON login_attempts(attempted_at);
            CREATE TABLE IF NOT EXISTS sync_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -894,6 +1187,7 @@ def initialize_db():
             );
             """
         )
+        playback_sessions.initialize(db)
         content_columns = {row[1] for row in db.execute("PRAGMA table_info(content)")}
         content_type_migration = "content_type" not in content_columns
         for column, definition in (
@@ -995,6 +1289,10 @@ def initialize_db():
         if "seats" not in sub_columns:
             db.execute("ALTER TABLE subscriptions ADD COLUMN seats INTEGER NOT NULL DEFAULT 4")
         db.execute("UPDATE subscriptions SET seats = 4 WHERE seats != 4")
+        order_columns = {row[1] for row in db.execute("PRAGMA table_info(payment_orders)")}
+        if "provider" not in order_columns:
+            db.execute("ALTER TABLE payment_orders ADD COLUMN provider TEXT NOT NULL DEFAULT 'nardopay'")
+        db.execute("CREATE INDEX IF NOT EXISTS payment_orders_provider ON payment_orders(provider)")
         db.execute("CREATE INDEX IF NOT EXISTS subscriptions_pairing_code ON subscriptions(pairing_code)")
         db.execute("CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id)")
         if DEMO_MODE and db.execute("SELECT COUNT(*) FROM content").fetchone()[0] == 0 and not AUTO_SYNC_ON_DEPLOY:
@@ -1283,6 +1581,19 @@ def split_extinf(line):
     return line, ""
 
 
+PLUTO_STITCH_RE = re.compile(
+    r"^https?://[a-z0-9.-]*pluto\.tv/v2/stitch/hls/channel/([0-9a-f]{24})/master\.m3u8", re.IGNORECASE
+)
+
+
+def normalize_playlist_stream_url(url):
+    """Rewrite Pluto stitch URLs carrying a dead `jwt=******` placeholder to a live redirector."""
+    match = PLUTO_STITCH_RE.match(url)
+    if match:
+        return "https://jmp2.uk/plu-" + match.group(1).lower() + ".m3u8"
+    return url
+
+
 def parse_iptv_org_playlist(playlist_text):
     if not playlist_text.lstrip("\ufeff \r\n").startswith("#EXTM3U"):
         raise ValueError("IPTV-org did not return an M3U playlist.")
@@ -1327,6 +1638,7 @@ def parse_iptv_org_playlist(playlist_text):
             and not parsed_url.username
             and not parsed_url.password
         ):
+            stream_url = normalize_playlist_stream_url(line)
             tvg_id = attributes.get("tvg-id", "").strip()
             country_match = re.search(r"\.([a-z]{2})(?:@|$)", tvg_id, re.IGNORECASE)
             country = infer_country(
@@ -1344,7 +1656,7 @@ def parse_iptv_org_playlist(playlist_text):
                     "category": group,
                     "country": country,
                     "poster_url": poster,
-                    "url": line[:4096],
+                    "url": stream_url[:4096],
                     "headers": dict(pending_headers),
                     "keys": identity,
                 })
@@ -1471,7 +1783,9 @@ def _servers_have_playable_url(servers_json):
 
 
 def merge_playlist_catalog(db, normalized, duplicates=0):
-    existing = db.execute("SELECT id, title, country, servers_json FROM content").fetchall()
+    existing = db.execute(
+        "SELECT id, title, country, servers_json FROM content WHERE content_type = 'live'"
+    ).fetchall()
     existing_ids = {row["id"] for row in existing}
     existing_by_id = {row["id"]: row for row in existing}
     existing_names = {
@@ -1853,6 +2167,9 @@ def upsert_provider_records(db, records):
         identity = _provider_title_identity(title, content_type)
         key = provider_title_key(title, content_type, year)
         poster = valid_public_url(record.get("poster_url"))
+        genres_json = json.dumps(record.get("genres") or [])
+        metadata_source = str(record.get("metadata_source") or "")[:32]
+        metadata_status = str(record.get("metadata_status") or "")[:32]
         candidates = existing.get(identity, [])
         row = None
         matching_year = [candidate for candidate_year, candidate in candidates if candidate_year == year and year]
@@ -1868,17 +2185,24 @@ def upsert_provider_records(db, records):
             explicit_id = str(record.get("id") or "").strip()[:160]
             if explicit_id:
                 content_id = explicit_id
+                known = db.execute(
+                    "SELECT id, title, content_type, servers_json FROM content WHERE id = ?", (content_id,)
+                ).fetchone()
+                if known:
+                    row = known
             else:
                 content_id = "media-" + hashlib.sha256((content_type + ":" + key).encode("utf-8")).hexdigest()[:24]
+        if row is None:
             db.execute(
                 """INSERT INTO content
                    (id, title, category, description, servers_json, content_type, country, poster_url,
-                    release_year, imdb_rating, tmdb_rating, rating_votes, popularity, enabled)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT(id) DO NOTHING""",
+                    release_year, imdb_rating, tmdb_rating, rating_votes, popularity, enabled,
+                    genres_json, metadata_source, metadata_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
                 (content_id, title, str(record.get("category") or "Movies")[:60],
                  str(record.get("description") or "")[:1000], json.dumps(incoming), content_type,
                  normalize_country(record.get("country")), poster, release_year, imdb_rating,
-                 tmdb_rating, rating_votes, popularity),
+                 tmdb_rating, rating_votes, popularity, genres_json, metadata_source, metadata_status),
             )
             fresh = db.execute(
                 "SELECT id, title, content_type, servers_json FROM content WHERE id = ?", (content_id,)
@@ -1916,10 +2240,14 @@ def upsert_provider_records(db, records):
                    tmdb_rating = COALESCE(?, tmdb_rating),
                    rating_votes = MAX(rating_votes, ?),
                    popularity = COALESCE(?, popularity),
+                   genres_json = CASE WHEN ? != '[]' THEN ? ELSE genres_json END,
+                   metadata_source = CASE WHEN ? != '' THEN ? ELSE metadata_source END,
+                   metadata_status = CASE WHEN ? != '' THEN ? ELSE metadata_status END,
                    content_type = 'series', category = ? WHERE id = ?""",
                 (
                     json.dumps(current[:10]), poster, description, release_year, imdb_rating, tmdb_rating,
-                    rating_votes, popularity, category if category else "Series", row["id"],
+                    rating_votes, popularity, genres_json, genres_json, metadata_source, metadata_source,
+                    metadata_status, metadata_status, category if category else "Series", row["id"],
                 ),
             )
         else:
@@ -1930,10 +2258,15 @@ def upsert_provider_records(db, records):
                    imdb_rating = COALESCE(?, imdb_rating),
                    tmdb_rating = COALESCE(?, tmdb_rating),
                    rating_votes = MAX(rating_votes, ?),
-                   popularity = COALESCE(?, popularity) WHERE id = ?""",
+                   popularity = COALESCE(?, popularity),
+                   genres_json = CASE WHEN ? != '[]' THEN ? ELSE genres_json END,
+                   metadata_source = CASE WHEN ? != '' THEN ? ELSE metadata_source END,
+                   metadata_status = CASE WHEN ? != '' THEN ? ELSE metadata_status END
+                   WHERE id = ?""",
                 (
                     json.dumps(current[:10]), poster, description, release_year, imdb_rating, tmdb_rating,
-                    rating_votes, popularity, row["id"],
+                    rating_votes, popularity, genres_json, genres_json, metadata_source, metadata_source,
+                    metadata_status, metadata_status, row["id"],
                 ),
             )
         merged += 1
@@ -1956,7 +2289,7 @@ def sync_providers_into_db(db=None, admin_user_id=None):
 
     records = providers.collect(on_batch=ingest_batch)
     if not records and imported == 0 and merged_dupes == 0:
-        return {"imported": 0, "merged": 0, "total": 0}
+        raise ValueError("MovieBox returned no catalog records. Check the configured source and server logs.")
     def finalize(write_db):
         series_from_api = reclassify_series_from_catalog(write_db)
         repair = repair_vod_catalog(write_db)
@@ -2005,6 +2338,10 @@ def vod_catalog_size(db):
 
 def catalog_item_from_row(row, include_servers):
     item = dict(row)
+    if item.get("content_type") in ("movie", "series") and item.get("metadata_source") != "cinemeta":
+        # Older imports and title-based lookups did not record rating provenance.
+        item["imdb_rating"] = None
+    item["tags"] = catalog_metadata.verified_genre_tags(item)
     servers_json = item.pop("servers_json")
     try:
         item["genres"] = json.loads(item.pop("genres_json", "[]") or "[]")
@@ -2039,6 +2376,165 @@ EXISTS (
       )
 )
 """
+
+VERIFIED_VOD_METADATA_SQL = """
+metadata_status = 'verified'
+AND CASE WHEN json_valid(genres_json) THEN
+    CASE WHEN json_type(genres_json) = 'array' THEN json_array_length(genres_json) > 0 ELSE 0 END
+    ELSE 0 END
+AND (
+    (content_type = 'movie' AND metadata_source = 'wikidata' AND metadata_match_score BETWEEN 0.99 AND 1.0)
+    OR (content_type IN ('movie', 'series') AND metadata_source = 'tmdb' AND COALESCE(tmdb_id, '') != '')
+    OR (content_type = 'series' AND metadata_source = 'tvmaze'
+        AND id GLOB 'vod-tvmaze-[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
+    OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
+        AND id GLOB 'vod-imdb-tt[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
+)
+"""
+
+IMDB_IDENTIFIED_VOD_SQL = """
+(
+    (content_type = 'movie' AND EXISTS (
+        SELECT 1 FROM wikidata_movie_metadata AS wm
+        WHERE wm.content_id = content.id AND wm.title = content.title
+          AND wm.release_year = content.release_year
+          AND wm.status IN ('matched', 'no_supported_genre')
+          AND wm.imdb_id GLOB 'tt[0-9]*' AND substr(wm.imdb_id, 3) NOT GLOB '*[^0-9]*'
+    ))
+    OR (content_type = 'series' AND metadata_source = 'tvmaze' AND metadata_status = 'verified'
+        AND EXISTS (
+            SELECT 1 FROM tvmaze_metadata AS tm
+            WHERE content.id = 'vod-tvmaze-' || tm.tvmaze_id
+              AND tm.imdb_id GLOB 'tt[0-9]*' AND substr(tm.imdb_id, 3) NOT GLOB '*[^0-9]*'
+        ))
+    OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
+        AND id GLOB 'vod-imdb-tt[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
+)
+"""
+
+
+def verified_imdb_id(db, row):
+    if row["metadata_source"] == "cinemeta" and re.fullmatch(r"vod-imdb-tt\d+", row["id"] or ""):
+        return row["id"][len("vod-imdb-"):]
+    if row["content_type"] == "movie":
+        match = db.execute(
+            """SELECT imdb_id FROM wikidata_movie_metadata
+               WHERE content_id = ? AND title = ? AND release_year = ?
+                 AND status IN ('matched', 'no_supported_genre')""",
+            (row["id"], row["title"], row["release_year"]),
+        ).fetchone()
+    elif (row["content_type"] == "series" and row["metadata_source"] == "tvmaze"
+          and row["metadata_status"] == "verified"
+          and re.fullmatch(r"vod-tvmaze-\d+", row["id"] or "")):
+        match = db.execute(
+            "SELECT imdb_id FROM tvmaze_metadata WHERE tvmaze_id = ?",
+            (int(row["id"][len("vod-tvmaze-"):]),),
+        ).fetchone()
+    else:
+        return ""
+    imdb_id = str(match["imdb_id"] or "") if match else ""
+    return imdb_id if re.fullmatch(r"tt\d+", imdb_id) else ""
+
+
+def verified_vod_shelf(db, content_type, page_size, page, genre=""):
+    """Return saved-source titles whose verified genre tags can be displayed."""
+    cursor = db.execute(
+        f"""SELECT * FROM content WHERE enabled = 1 AND content_type = ?
+            AND ({VERIFIED_VOD_METADATA_SQL}) AND ({PLAYABLE_VOD_SOURCE_SQL})
+            AND ({IMDB_IDENTIFIED_VOD_SQL}) AND release_year >= 2000
+            ORDER BY COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id""",
+        (content_type,),
+    )
+    skipped = 0
+    items = []
+    for row in cursor:
+        item = catalog_item_from_row(row, False)
+        tags = item["tags"]
+        if not tags or (genre and not any(tag["value"].casefold() == genre.casefold() for tag in tags)):
+            continue
+        if skipped < (page - 1) * page_size:
+            skipped += 1
+            continue
+        items.append(item | {"content_id": row["id"], "year": row["release_year"],
+                             "vote_average": row["tmdb_rating"], "search_query": row["title"]})
+        if len(items) == page_size:
+            break
+    return items
+
+
+def vod_catalog_shelf(kind, limit, page, genre, row_id, title, sort):
+    """Live Cinemeta shelf. Records are persisted so cards are playable."""
+    loader = vod_catalog.trending if row_id == "trending" else vod_catalog.new_releases
+    try:
+        records = loader(kind, limit, page, genre)
+    except Exception:
+        records = []
+    if not records:
+        return {"id": row_id, "title": title, "sort": sort, "items": [],
+                "note": "The live catalog is unreachable right now."}
+    ids = [record["id"] for record in records]
+    saved = persist_shelf_records(records, ids)
+    items = []
+    for record in records:
+        row = saved.get(record["id"])
+        item = catalog_item_from_row(row, False) if row else shelf_item_from_record(record)
+        items.append(item | {"content_id": record["id"], "year": record.get("release_year"),
+                             "vote_average": None, "search_query": record.get("title")})
+    return {"id": row_id, "title": title, "sort": sort, "items": items}
+
+
+def shelf_item_from_record(record):
+    """Card payload straight from provider data, used when the DB is busy."""
+    return {
+        "id": record["id"],
+        "title": record.get("title") or "",
+        "content_type": record.get("content_type") or "movie",
+        "poster_url": record.get("poster_url") or "",
+        "release_year": record.get("release_year"),
+        "imdb_rating": record.get("imdb_rating"),
+        "genres": record.get("genres") or [],
+        "tags": [
+            {"category": "genre", "value": genre, "source": "cinemeta"}
+            for genre in (record.get("genres") or [])
+            if genre in catalog_metadata.CINEMETA_GENRES
+        ],
+    }
+
+
+def persist_shelf_records(records, ids):
+    """Save shelf records without letting a running sync stall the render.
+
+    Reads first (WAL readers never block) and only attempts a write when a
+    record is genuinely missing, so a long-running sync costs the render
+    nothing. The caller falls back to provider data for anything unsaved.
+    """
+    saved = {}
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        with closing(connect_db(timeout=2)) as db:
+            saved = {
+                row["id"]: row
+                for row in db.execute(f"SELECT * FROM content WHERE id IN ({placeholders})", ids)
+            }
+            if len(saved) == len(ids):
+                return saved
+
+            def persist():
+                try:
+                    upsert_provider_records(db, records)
+                    db.commit()
+                except sqlite3.Error:
+                    db.rollback()
+                    raise
+
+            best_effort_write(persist, attempts=1, timeout=1)
+            saved = {
+                row["id"]: row
+                for row in db.execute(f"SELECT * FROM content WHERE id IN ({placeholders})", ids)
+            }
+    except sqlite3.Error:
+        pass
+    return saved
 
 
 def catalog_view_filters(section):
@@ -2268,6 +2764,8 @@ def fetch_catalog_page(
     radio_only=False,
     live_tv_only=False,
     sort="",
+    curated=False,
+    page_info=None,
 ):
     clauses = []
     params = []
@@ -2275,44 +2773,8 @@ def fetch_catalog_page(
         clauses.append("enabled = 1")
     if content_type in ("movie", "series") and not admin:
         clauses.append(PLAYABLE_VOD_SOURCE_SQL)
-        clauses.append("tmdb_id IS NOT NULL")
-        junk_title_terms = {
-            str(term).strip().casefold()
-            for term in providers.VOD_JUNK_TERMS
-            if str(term).strip()
-        } | {
-            "playlist", "mixtape", "full album", "reaction video", "recap video",
-            "review video", "music video", "visualizer video", "lyrics video",
-            "lesson", "trailer only", "behind the scenes only",
-        }
-        clauses.extend(
-            "LOWER(COALESCE(title, '')) NOT LIKE ?" for _term in junk_title_terms
-        )
-        params.extend("%" + term + "%" for term in sorted(junk_title_terms))
-        title_lower = "LOWER(COALESCE(title, ''))"
-        clauses.append(
-            f"NOT ({title_lower} LIKE '%dj %' AND "
-            f"({title_lower} LIKE '% ft %' OR {title_lower} LIKE '% feat %' "
-            f"OR {title_lower} LIKE '% featuring %'))"
-        )
-        clauses.append(
-            f"NOT ({title_lower} LIKE '%compilation%' AND "
-            f"({title_lower} LIKE '%audio%' OR {title_lower} LIKE '%music%' "
-            f"OR {title_lower} LIKE '%song%' OR {title_lower} LIKE '%non-stop%' "
-            f"OR {title_lower} LIKE '%nonstop%'))"
-        )
-        clauses.extend((
-            "release_year >= ?",
-            "release_year <= ?",
-        ))
-        params.extend((1985, datetime.now().year + 1))
-        if not query:
-            clauses.append("LOWER(COALESCE(category, '')) != 'archive'")
-            if sort != "recent":
-                clauses.extend((
-                    "rating_votes >= 500",
-                    "MAX(COALESCE(tmdb_rating, 0), COALESCE(imdb_rating, 0)) >= 6",
-                ))
+    if curated and content_type in ("movie", "series"):
+        clauses.append(IMDB_IDENTIFIED_VOD_SQL)
     if radio_only:
         clauses.append("content_type = 'live'")
         clauses.append(RADIO_MATCH_SQL)
@@ -2365,6 +2827,9 @@ def fetch_catalog_page(
         order_sql = "CASE WHEN added_at IS NULL OR added_at = '' THEN 1 ELSE 0 END, added_at DESC, rowid DESC"
     elif content_type in ("movie", "series") and not radio_only and not live_tv_only:
         order_sql, order_params = vod_catalog_order_sql(content_type, query)
+        if sort == "verified" and not query:
+            order_sql = (f"CASE WHEN enabled = 1 AND ({VERIFIED_VOD_METADATA_SQL}) "
+                         f"AND ({PLAYABLE_VOD_SOURCE_SQL}) THEN 0 ELSE 1 END, {order_sql}")
     else:
         order_sql = "content_type, country, title"
     prefer = normalize_country(prefer_country) if prefer_country else ""
@@ -2379,17 +2844,40 @@ def fetch_catalog_page(
         ).fetchall()
         scored = []
         for row in raw_rows:
-            if providers.is_vod_junk_item({"title": row["title"], "category": row["category"]}):
-                continue
             fame = famous_search.fame_score(row["title"], famous)
             title = str(row["title"] or "").casefold()
             q = query.casefold()
             exact = 200 if title == q else 80 if title.startswith(q) else 0
             scored.append((fame + exact, row))
         scored.sort(key=lambda item: (-item[0], item[1]["title"]))
-        ranked = [row for score, row in scored if score > 0][:30]
+        ranked = [row for _score, row in scored][:30]
         total = len(ranked)
         rows = ranked[page_offset:page_offset + min(page_size, 30)]
+        return total, rows
+    if curated and content_type in ("movie", "series") and not query:
+        newer = where + " AND release_year >= 2000"
+        older = where + " AND release_year BETWEEN 1888 AND 1999"
+        newer_count = db.execute(f"SELECT COUNT(*) FROM content{newer}", params).fetchone()[0]
+        older_count = db.execute(f"SELECT COUNT(*) FROM content{older}", params).fetchone()[0]
+        older_start = max(1500, newer_count)
+        total = older_start + older_count if older_count else newer_count
+        if page_info is not None:
+            page_info.update(total_items=newer_count + older_count, pagination_slots=total)
+        rows = []
+        if page_offset < newer_count:
+            rows.extend(db.execute(
+                f"SELECT * FROM content{newer} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                params + order_params + [page_size, page_offset],
+            ).fetchall())
+        if page_offset + page_size > older_start:
+            old_offset = max(0, page_offset - older_start)
+            gap = max(0, older_start - max(page_offset, newer_count))
+            remaining = page_size - len(rows) - gap
+            if remaining > 0:
+                rows.extend(db.execute(
+                    f"SELECT * FROM content{older} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    params + order_params + [remaining, old_offset],
+                ).fetchall())
         return total, rows
     rows = db.execute(
         f"SELECT * FROM content{where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
@@ -2657,6 +3145,45 @@ def run_vod_metadata_sync():
             VOD_METADATA_SYNC_LOCK.release()
 
 
+def verified_metadata_scripts():
+    names = ("enrich_wikidata_movies.py", "enrich_tvmaze_catalog.py")
+    paths = []
+    for name in names:
+        path = ROOT / name
+        if not path.is_file():
+            path = ROOT / "scripts" / name
+        if not path.is_file():
+            raise RuntimeError(f"Metadata updater is missing: {name}")
+        paths.append(path)
+    return paths
+
+
+def run_verified_metadata_sync(paths):
+    try:
+        for path in paths:
+            result = subprocess.run(
+                [sys.executable, str(path), "--database", str(DATABASE), "--apply"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=3600, check=False,
+            )
+            if result.returncode:
+                raise RuntimeError(f"{path.name} failed: {result.stderr.strip()[:500] or 'check service logs'}")
+        with closing(connect_db()) as db, db:
+            verified = db.execute(
+                f"SELECT COUNT(*) FROM content WHERE enabled=1 AND ({IMDB_IDENTIFIED_VOD_SQL})"
+            ).fetchone()[0]
+            sync_state_set(db, "vod_metadata_sync_last_at", now_iso())
+            sync_state_set(db, "vod_metadata_sync_last_summary", json.dumps({"identified": verified}))
+            sync_state_set(db, "vod_metadata_sync_last_error", "")
+    except (OSError, subprocess.SubprocessError, RuntimeError, sqlite3.Error) as error:
+        with closing(connect_db()) as db, db:
+            sync_state_set(db, "vod_metadata_sync_last_error", str(error)[:600])
+        print(f"[verified-metadata-sync] failed: {error}", file=sys.stderr, flush=True)
+    finally:
+        with closing(connect_db()) as db, db:
+            sync_state_set(db, "vod_metadata_sync_running", "0")
+        VOD_METADATA_SYNC_LOCK.release()
+
+
 def _warm_omdb_shelves():
     try:
         omdb_browse.browse_shelves("movie", limit=14)
@@ -2777,6 +3304,159 @@ def featured_omdb_items(kind):
         return kept or raw
 
 
+def db_write_retry(callback, attempts=6, delay=1.5):
+    """Run a write callback, retrying while other syncs hold the write lock."""
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return callback()
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower() and "busy" not in str(error).lower():
+                raise
+            last_error = error
+            time.sleep(delay * (attempt + 1))
+    raise last_error
+
+
+def best_effort_write(callback, attempts=3, delay=0.4, timeout=4):
+    """Short-timeout write for request paths that must not wait on a long sync."""
+    for attempt in range(attempts):
+        try:
+            return callback()
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower() and "busy" not in str(error).lower():
+                raise
+            if attempt == attempts - 1:
+                return None
+            time.sleep(delay * (attempt + 1))
+    return None
+
+
+def _record_login_attempt(identity_hash, now, clear=False):
+    with closing(connect_db(timeout=4)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM login_attempts WHERE attempted_at < ?", (now - 900,))
+        if clear:
+            db.execute("DELETE FROM login_attempts WHERE identity_hash = ?", (identity_hash,))
+        else:
+            db.execute("INSERT INTO login_attempts (identity_hash, attempted_at) VALUES (?, ?)", (identity_hash, now))
+
+
+def sync_vod_catalog_into_db(db=None, admin_user_id=None):
+    """Pull the live Cinemeta/YTS catalog into the database."""
+    imported = 0
+    merged_dupes = 0
+
+    def ingest_batch(batch):
+        nonlocal imported, merged_dupes
+        if not batch:
+            return
+
+        def write():
+            with connect_db() as batch_db:
+                added, dupes = upsert_provider_records(batch_db, batch)
+                batch_db.commit()
+            return added, dupes
+
+        added, dupes = db_write_retry(write)
+        imported += added
+        merged_dupes += dupes
+
+    records = vod_catalog.collect(on_batch=ingest_batch)
+    if not records and imported == 0 and merged_dupes == 0:
+        raise ValueError("The live VOD catalog returned no records.")
+
+    def finish():
+        with connect_db() as write_db:
+            repair = repair_vod_catalog(write_db)
+            total = vod_catalog_size(write_db)
+            if admin_user_id:
+                write_db.execute(
+                    "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        admin_user_id,
+                        "vod-catalog",
+                        "Live VOD catalog sync",
+                        f"Added {imported}; merged {merged_dupes} duplicates; disabled_junk {repair['disabled_junk']}; total {total}",
+                        now_iso(),
+                    ),
+                )
+            write_db.commit()
+        return total, repair
+
+    total, repair = db_write_retry(finish)
+    return {"imported": imported, "merged": merged_dupes, "total": total, "repair": repair}
+
+
+def run_vod_catalog_sync():
+    if not VOD_CATALOG_SYNC_LOCK.acquire(blocking=False):
+        return {"skipped": True}
+
+    def mark_running():
+        with connect_db() as db:
+            admin_id = system_admin_id(db)
+            sync_state_set(db, "vod_catalog_sync_running", "1")
+            sync_state_set(db, "vod_catalog_sync_started_at", now_iso())
+            db.commit()
+        return admin_id
+
+    try:
+        admin_id = db_write_retry(mark_running)
+    except sqlite3.Error:
+        VOD_CATALOG_SYNC_LOCK.release()
+        raise
+    try:
+        result = sync_vod_catalog_into_db(admin_user_id=admin_id)
+
+        def mark_done():
+            with connect_db() as db:
+                sync_state_set(db, "vod_catalog_sync_last_at", now_iso())
+                sync_state_set(db, "vod_catalog_sync_last_summary", json.dumps(
+                    {k: result[k] for k in ("imported", "merged", "total")}
+                ))
+                sync_state_set(db, "vod_catalog_sync_last_error", "")
+                db.commit()
+
+        db_write_retry(mark_done)
+        print("[vod-catalog] synced", json.dumps({k: result[k] for k in ("imported", "merged", "total")}), flush=True)
+    except Exception as error:
+        def mark_failed():
+            with connect_db() as db:
+                sync_state_set(db, "vod_catalog_sync_last_error", str(error))
+                db.commit()
+
+        try:
+            db_write_retry(mark_failed)
+        except sqlite3.Error:
+            pass
+        print("[vod-catalog] failed:", error, flush=True)
+    finally:
+        def mark_idle():
+            with connect_db() as db:
+                sync_state_set(db, "vod_catalog_sync_running", "0")
+                db.commit()
+
+        try:
+            db_write_retry(mark_idle)
+        except sqlite3.Error:
+            pass
+        VOD_CATALOG_SYNC_LOCK.release()
+
+
+def vod_catalog_refresh_forever():
+    run_vod_catalog_sync()
+    interval = max(15, VOD_CATALOG_REFRESH_MINUTES) * 60
+    while True:
+        time.sleep(interval)
+        run_vod_catalog_sync()
+
+
+def start_vod_catalog_sync_background():
+    if not VOD_CATALOG_SYNC_ON_START:
+        return
+    threading.Thread(target=vod_catalog_refresh_forever, name="vod-catalog-sync", daemon=True).start()
+
+
 def start_vod_bulk_sync_background():
     if VOD_BULK_SYNC_ON_START or VOD_BULK_SYNC_ON_DEPLOY:
         threading.Thread(target=run_vod_bulk_catalog_sync, name="vod-bulk-sync", daemon=True).start()
@@ -2886,6 +3566,9 @@ def run_deploy_catalog_sync():
                 summary["live"] = sync_iptv_org_into_db(db, admin_id)
             except Exception as error:
                 summary["live"] = {"error": str(error)}
+            # Release the write lock between phases so request paths can write
+            # while the remaining network-bound sources are still fetching.
+            db.commit()
             for source_kind, source_value in deploy_manifest_sources():
                 label = source_value
                 summary["manifest_sources"].append(label)
@@ -2895,17 +3578,20 @@ def run_deploy_catalog_sync():
                     summary["movies_series"].append({"source": label, **result})
                 except Exception as error:
                     summary["movies_series"].append({"source": label, "error": str(error)})
+                db.commit()
             if MOVIEBOX_SYNC:
                 summary["moviebox"] = None
                 try:
                     summary["moviebox"] = sync_providers_into_db(db, admin_id)
                 except Exception as error:
                     summary["moviebox"] = {"error": str(error)}
+                db.commit()
             if RADIO_BROWSER_SYNC_ON_DEPLOY:
                 try:
                     summary["radio"] = sync_radio_browser_into_db(db, admin_id)
                 except Exception as error:
                     summary["radio"] = {"error": str(error)}
+                db.commit()
             summary["vod_bulk"] = {"started_in_background": VOD_BULK_SYNC_ON_DEPLOY}
             type_counts = {
                 row["content_type"]: row["count"]
@@ -2974,7 +3660,7 @@ def resolve_drama_channel(channel_id):
         if live.get("agent") and live["agent"] != "redirect":
             direct_headers.setdefault("User-Agent", str(live["agent"]))
         else:
-            direct_headers.setdefault("User-Agent", "Mozilla/5.0")
+            direct_headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
         if is_dash_url(direct_url):
             servers.append(register_dash_server("Drama Live DASH", direct_url, direct_headers))
         elif is_hls_url(direct_url):
@@ -3082,6 +3768,57 @@ def is_progressive_video_url(url):
     return Path(urlparse(url).path.lower()).suffix in {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".ts", ".ogv"}
 
 
+def is_youtube_page_url(url):
+    """YouTube channel/watch pages are HTML, not media, so they need an embed frame."""
+    host = (urlparse(url).hostname or "").lower()
+    if host not in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}:
+        return False
+    path = urlparse(url).path.lower()
+    return path.startswith(("/@", "/channel/", "/c/", "/user/", "/watch", "/live/", "/playlist")) or host == "youtu.be"
+
+
+def youtube_embed_url(url):
+    parsed = urlparse(url)
+    path = parsed.path.rstrip("/")
+    if parsed.hostname and parsed.hostname.lower() == "youtu.be":
+        return "https://www.youtube.com/embed/" + path.lstrip("/")
+    if path.startswith("/watch"):
+        video_id = urllib.parse.parse_qs(parsed.query).get("v", [""])[0]
+        if video_id:
+            return "https://www.youtube.com/embed/" + video_id
+    if path.startswith("/live/"):
+        return "https://www.youtube.com/embed/" + path[len("/live/"):]
+    # Channel pages need the live_stream embed form, which only accepts a UC… id.
+    if path.startswith(("/@", "/channel/", "/c/", "/user/")):
+        channel_id = youtube_channel_id(url)
+        if channel_id:
+            return "https://www.youtube.com/embed/live_stream?channel=" + channel_id
+    return "https://www.youtube.com/embed/" + path.lstrip("/")
+
+
+YOUTUBE_CHANNEL_CACHE = {}
+
+
+def youtube_channel_id(url):
+    """Resolve a YouTube handle/vanity page to its UC… channel id."""
+    if url in YOUTUBE_CHANNEL_CACHE:
+        return YOUTUBE_CHANNEL_CACHE[url]
+    path = urlparse(url).path
+    if path.startswith("/channel/"):
+        channel_id = path[len("/channel/"):].strip("/")
+        YOUTUBE_CHANNEL_CACHE[url] = channel_id
+        return channel_id
+    command = ["curl", "-k", "-L", "-sS", "--max-time", "10",
+               "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+               "-H", "Accept-Language: en-US,en;q=0.9", url]
+    process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    match = re.search(r'"channelId":"(UC[\w-]{20,24})"', process.stdout.decode("utf-8", errors="replace"))
+    channel_id = match.group(1) if match else ""
+    if channel_id:
+        YOUTUBE_CHANNEL_CACHE[url] = channel_id
+    return channel_id
+
+
 def is_audio_stream_url(url):
     return Path(urlparse(url).path.lower()).suffix in {".mp3", ".aac", ".oga", ".ogg", ".opus", ".wav", ".flac"}
 
@@ -3104,18 +3841,24 @@ def register_hls_server(name, url, headers):
         "url": url,
         "proxyUrl": media_path + "/playlist",
         "transcodeUrl": media_path + "/transcode",
+        "qualityHeights": TRANSCODE_QUALITY_HEIGHTS,
     }
 
 
 def register_direct_server(name, url, headers):
     token = secrets.token_urlsafe(24)
     MEDIA_SOURCES[token] = {"url": url, "headers": headers, "type": "direct"}
-    return {
+    server = {
         "name": name,
         "url": url,
         "directUrl": url,
         "transcodeUrl": "/api/media/" + token + "/transcode",
+        "qualityHeights": TRANSCODE_QUALITY_HEIGHTS,
     }
+    if url.startswith("http://"):
+        # Plain-http stations are blocked as mixed content on an https page.
+        server["streamUrl"] = "/api/media/" + token + "/stream"
+    return server
 
 
 def register_dash_server(name, url, headers):
@@ -3126,6 +3869,7 @@ def register_dash_server(name, url, headers):
         "url": url,
         "dashUrl": url,
         "transcodeUrl": "/api/media/" + token + "/transcode",
+        "qualityHeights": TRANSCODE_QUALITY_HEIGHTS,
     }
 
 
@@ -3147,14 +3891,45 @@ def server_playback_headers(server):
         if isinstance(key, str) and isinstance(value, (str, int, float))
     } if isinstance(raw_headers, dict) else {}
     headers.setdefault("Accept", "*/*")
-    headers.setdefault("User-Agent", "Mozilla/5.0")
+    headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
     return headers
+
+
+def sniff_media_kind(url, headers):
+    """Classify a stream whose URL carries no file extension.
+
+    Radio and IPTV endpoints are frequently bare paths (``/98``, ``/play/a0cn``)
+    that serve raw MP3/AAC or an HLS manifest. Guessing from the URL alone makes
+    the proxy rewrite audio bytes as a playlist, so read the first bytes instead.
+    """
+    command = ["curl", "-k", "-L", "-sS", "--max-time", "8", "-r", "0-1023", "-o", "-",
+               "-w", "\nOVARA_CT:%{content_type}"]
+    for key, value in (headers or {}).items():
+        command.extend(["-H", f"{key}: {value}"])
+    command.append(url)
+    process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    marker = b"\nOVARA_CT:"
+    if marker not in process.stdout:
+        return "hls"
+    body, metadata = process.stdout.rsplit(marker, 1)
+    content_type = metadata.decode("utf-8", errors="replace").strip().lower()
+    if body.lstrip().startswith(b"#EXTM3U") or "mpegurl" in content_type:
+        return "hls"
+    if content_type.startswith(("audio/", "video/", "application/ogg")):
+        return "direct"
+    if body.lstrip()[:1] == b"<":
+        return "direct"
+    return "hls"
 
 
 def register_playback_server(name, url, headers):
     if is_dash_url(url):
         return register_dash_server(name, url, headers)
     if is_progressive_video_url(url) or is_audio_stream_url(url):
+        return register_direct_server(name, url, headers)
+    # Some stations advertise a .m3u8 path but answer with raw MPEG-TS bytes.
+    # hls.js cannot parse that, so trust the sniffed bytes over the extension.
+    if sniff_media_kind(url, headers) == "direct":
         return register_direct_server(name, url, headers)
     return register_hls_server(name, url, headers)
 
@@ -3163,6 +3938,21 @@ def resolve_saved_playback_servers(saved_servers):
     servers = []
     for index, server in enumerate(saved_servers or []):
         if not isinstance(server, dict):
+            continue
+        if str(server.get("provider") or "").lower() == "embed":
+            embed = str(server.get("url") or "").strip()
+            if not embed and server.get("ref") and server.get("host"):
+                try:
+                    season = int(server.get("se") or 0)
+                    episode = int(server.get("ep") or 0)
+                except (TypeError, ValueError):
+                    season = episode = 0
+                embed = vod_catalog.embed_url(
+                    str(server["host"]), str(server["ref"]),
+                    "series" if season or episode else "movie", season, episode,
+                )
+            if embed.startswith(("http://", "https://")):
+                servers.append({"name": f"Server {index + 1}", "url": embed})
             continue
         source_url = server_playback_url(server)
         if not source_url or not is_direct_media_url(source_url):
@@ -3444,14 +4234,285 @@ def claim_device_user(db, fingerprint, ip, label=""):
     return user_view(db.execute("SELECT id, email, role FROM users WHERE id = ?", (user_id,)).fetchone())
 
 
+def smtp_sender():
+    """Envelope sender. Falls back to the login user when unset."""
+    return SMTP_FROM or SMTP_USER
+
+
+def smtp_configured():
+    return bool(SMTP_HOST and smtp_sender() and (SMTP_USER and SMTP_PASSWORD or SMTP_SECURITY == "plain"))
+
+
+def send_mail(message):
+    """Deliver one message over the configured relay.
+
+    Keeps the Gmail path working unchanged while allowing a privacy provider or
+    a local relay. STARTTLS is required unless the relay is explicitly plain.
+    """
+    if SMTP_SECURITY == "ssl":
+        client = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15, context=ssl.create_default_context())
+    else:
+        client = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+    with client as smtp:
+        smtp.ehlo()
+        if SMTP_SECURITY == "starttls":
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+        if SMTP_USER and SMTP_PASSWORD:
+            smtp.login(SMTP_USER, SMTP_PASSWORD)
+        smtp.send_message(message)
+
+
+def reset_email_configured():
+    parsed = urlparse(PUBLIC_URL)
+    return bool(
+        smtp_configured()
+        and parsed.scheme == "https" and parsed.hostname
+        and not parsed.username and not parsed.password
+        and not parsed.path and not parsed.query and not parsed.fragment
+    )
+
+
+def send_verification_code(email, code):
+    message = EmailMessage()
+    message["From"] = smtp_sender()
+    message["To"] = email
+    message["Subject"] = "Verify your Ovara+ email"
+    message.set_content(
+        f"Your Ovara+ verification code is {code}. It expires in 10 minutes.\n\n"
+        "If you did not request this, ignore this message. Do not share the code."
+    )
+    send_mail(message)
+
+
+def begin_registration(email, password, referral_code=""):
+    if not isinstance(email, str) or len(email) > 254:
+        raise ValueError("Enter a valid email address.")
+    email = email.strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or email.endswith("@ovara.device"):
+        raise ValueError("Enter a valid email address.")
+    if not isinstance(password, str) or not 10 <= len(password) <= 1024:
+        raise ValueError("Password must contain 10 to 1024 characters.")
+    if not isinstance(referral_code, str) or (referral_code and not re.fullmatch(r"[A-Za-z0-9_-]{16}", referral_code)):
+        raise ValueError("Enter a valid referral code.")
+    now = time.time()
+    email_hash = hashlib.sha256(email.encode()).hexdigest()
+    code = f"{secrets.randbelow(1000000):06d}"
+    encoded_password = password_hash(password)
+    encoded_code = password_hash(code)
+    with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM registration_requests WHERE requested_at < ?", (now - 3600,))
+        db.execute("DELETE FROM pending_registrations WHERE expires_at <= ?", (now,))
+        db.execute("DELETE FROM pending_referrals WHERE email NOT IN (SELECT email FROM pending_registrations)")
+        recent = db.execute(
+            "SELECT COUNT(*) FROM registration_requests WHERE email_hash = ? AND requested_at > ?",
+            (email_hash, now - 900),
+        ).fetchone()[0]
+        total = db.execute("SELECT COUNT(*) FROM registration_requests").fetchone()[0]
+        if recent >= 3 or total >= 300:
+            raise ValueError("Too many registration requests. Please try again later.")
+        db.execute("INSERT INTO registration_requests (email_hash, requested_at) VALUES (?, ?)", (email_hash, now))
+        existing = db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone()
+        if existing:
+            return
+        referrer = None
+        if referral_code:
+            referrer = db.execute(
+                """SELECT users.id FROM referral_codes JOIN users ON users.id = referral_codes.user_id
+                   WHERE referral_codes.code = ? AND users.role = 'subscriber' AND users.email != ?""",
+                (referral_code, email),
+            ).fetchone()
+            if not referrer:
+                raise ValueError("Referral code was not found or cannot be used.")
+        db.execute(
+            """INSERT INTO pending_registrations (email, password_hash, code_hash, expires_at, attempts)
+               VALUES (?, ?, ?, ?, 0)
+               ON CONFLICT(email) DO UPDATE SET password_hash = excluded.password_hash,
+                   code_hash = excluded.code_hash, expires_at = excluded.expires_at, attempts = 0""",
+            (email, encoded_password, encoded_code, now + 600),
+        )
+        db.execute("DELETE FROM pending_referrals WHERE email = ?", (email,))
+        if referrer:
+            db.execute("INSERT INTO pending_referrals (email, referrer_id) VALUES (?, ?)", (email, referrer["id"]))
+    try:
+        send_verification_code(email, code)
+    except (smtplib.SMTPException, OSError, ValueError):
+        with closing(connect_db()) as db, db:
+            db.execute("DELETE FROM pending_registrations WHERE email = ? AND code_hash = ?", (email, encoded_code))
+            if db.execute("SELECT 1 FROM pending_registrations WHERE email = ?", (email,)).fetchone() is None:
+                db.execute("DELETE FROM pending_referrals WHERE email = ?", (email,))
+        sys.stderr.write("Verification email delivery failed; check SMTP configuration and service logs.\n")
+        raise RuntimeError("Could not send verification email. Please try again later.") from None
+
+
+def finish_registration(email, code):
+    if not isinstance(email, str) or len(email) > 254 or not isinstance(code, str) or not re.fullmatch(r"\d{6}", code, re.ASCII):
+        raise ValueError("Invalid or expired verification code.")
+    email = email.strip().lower()
+    with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        pending = db.execute("SELECT * FROM pending_registrations WHERE email = ?", (email,)).fetchone()
+        if not pending or pending["expires_at"] <= time.time() or pending["attempts"] >= 5:
+            raise ValueError("Invalid or expired verification code.")
+        if not verify_password(code, pending["code_hash"]):
+            db.execute("UPDATE pending_registrations SET attempts = attempts + 1 WHERE email = ?", (email,))
+            # Commit the failed attempt before returning an error.
+            db.commit()
+            raise ValueError("Invalid or expired verification code.")
+        try:
+            cursor = db.execute(
+                "INSERT INTO users (email, password_hash, role, created_at) VALUES (?, ?, 'subscriber', ?)",
+                (email, pending["password_hash"], now_iso()),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError("Invalid or expired verification code.") from None
+        referral = db.execute("SELECT referrer_id FROM pending_referrals WHERE email = ?", (email,)).fetchone()
+        if referral:
+            db.execute("INSERT INTO referrals (referred_id, referrer_id) VALUES (?, ?)",
+                       (cursor.lastrowid, referral["referrer_id"]))
+        db.execute("DELETE FROM pending_referrals WHERE email = ?", (email,))
+        db.execute("DELETE FROM pending_registrations WHERE email = ?", (email,))
+        return {"id": cursor.lastrowid, "email": email, "role": "subscriber"}
+
+
+def referral_code_for_user(db, user_id):
+    row = db.execute("SELECT code FROM referral_codes WHERE user_id = ?", (user_id,)).fetchone()
+    if row:
+        return row["code"]
+    for _ in range(5):
+        code = secrets.token_urlsafe(12)
+        try:
+            db.execute("INSERT INTO referral_codes (user_id, code) VALUES (?, ?)", (user_id, code))
+            return code
+        except sqlite3.IntegrityError:
+            row = db.execute("SELECT code FROM referral_codes WHERE user_id = ?", (user_id,)).fetchone()
+            if row:
+                return row["code"]
+    raise RuntimeError("Could not generate a unique referral code.")
+
+
+def send_password_reset(email, token):
+    message = EmailMessage()
+    message["From"] = smtp_sender()
+    message["To"] = email
+    message["Subject"] = "Reset your Ovara+ password"
+    message.set_content(
+        "A password reset was requested for your Ovara+ account.\n\n"
+        f"Open this link within 30 minutes:\n{PUBLIC_URL}/#reset={token}\n\n"
+        "If you did not request this, you can ignore this message."
+    )
+    send_mail(message)
+
+
+def request_password_reset(email):
+    now = time.time()
+    email = str(email or "").strip().lower()
+    email_hash = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    token = secrets.token_urlsafe(32)
+    with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM password_reset_requests WHERE requested_at < ?", (now - 3600,))
+        recent = db.execute(
+            "SELECT COUNT(*) FROM password_reset_requests WHERE email_hash = ? AND requested_at > ?",
+            (email_hash, now - 900),
+        ).fetchone()[0]
+        total = db.execute("SELECT COUNT(*) FROM password_reset_requests").fetchone()[0]
+        if recent >= 3 or total >= 300:
+            return
+        db.execute("INSERT INTO password_reset_requests (email_hash, requested_at) VALUES (?, ?)", (email_hash, now))
+        user = db.execute("SELECT id FROM users WHERE email = ? AND email NOT LIKE '%@ovara.device'", (email,)).fetchone()
+        if not user:
+            return
+        db.execute(
+            """INSERT INTO password_resets (user_id, token_hash, expires_at, requested_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET token_hash = excluded.token_hash,
+                   expires_at = excluded.expires_at, requested_at = excluded.requested_at""",
+            (user["id"], hashlib.sha256(token.encode()).hexdigest(), now + 1800, now),
+        )
+    try:
+        send_password_reset(email, token)
+    except (smtplib.SMTPException, OSError, ValueError):
+        sys.stderr.write("Password reset email delivery failed; check SMTP configuration and service logs.\n")
+
+
+def complete_password_reset(token, password):
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise ValueError("This reset link is invalid or expired.")
+    if not isinstance(password, str) or not 10 <= len(password) <= 1024:
+        raise ValueError("Password must contain 10 to 1024 characters.")
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    encoded_password = password_hash(password)
+    with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        reset = db.execute(
+            "SELECT user_id FROM password_resets WHERE token_hash = ? AND expires_at > ?",
+            (token_hash, time.time()),
+        ).fetchone()
+        if not reset:
+            raise ValueError("This reset link is invalid or expired.")
+        user_id = reset["user_id"]
+        db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (encoded_password, user_id))
+        db.execute("DELETE FROM password_resets WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+        for session_token, session in list(SESSIONS.items()):
+            if session[0] == user_id:
+                SESSIONS.pop(session_token, None)
+
+
 class OvaraHandler(BaseHTTPRequestHandler):
     server_version = "OvaraPrototype/0.1"
+
+    def version_string(self):
+        # Drop the Python version so the stack is not advertised.
+        return "Ovara"
+
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
+
+    def _guard(self, route):
+        # A bare traceback in the log is fine, but the client should get a
+        # clean 500 with the security headers rather than a dropped socket.
+        try:
+            route()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            traceback.print_exc()
+            if getattr(self, "_response_started", False):
+                return
+            try:
+                self.send_json(500, {"error": "Internal server error."})
+            except Exception:
+                pass
+
+    def end_headers(self):
+        self._send_security_headers()
+        super().end_headers()
+
+    def _send_security_headers(self):
+        # Every response gets these, including errors and static files, so a
+        # single missed route cannot leak a referrer or allow framing.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "geolocation=(), camera=(), microphone=(), payment=(), usb=()")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        self.send_header("Content-Security-Policy", CSP_POLICY)
 
     def log_message(self, fmt, *args):
         message = fmt % args
         if "/api/media/" in message:
             return
-        sys.stderr.write("%s - %s\n" % (self.address_string(), message))
+        if LOG_CLIENT_IP:
+            sys.stderr.write("%s - %s\n" % (self.address_string(), message))
+        else:
+            sys.stderr.write("%s\n" % message)
 
     def write_response(self, body):
         try:
@@ -3465,7 +4526,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
         cross_site = bool(cors_origin and urlparse(cors_origin).netloc != host)
         if cross_site:
             return f"Path=/; HttpOnly; Secure; SameSite=None; Max-Age={max_age}"
-        return f"Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        return f"Path=/; HttpOnly{secure}; SameSite=Lax; Max-Age={max_age}"
 
     def cors_origin(self):
         origin = self.headers.get("Origin", "")
@@ -3525,18 +4587,25 @@ class OvaraHandler(BaseHTTPRequestHandler):
         else:
             SESSIONS.pop(token, None)
             token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            with connect_db() as db:
+            with closing(connect_db(timeout=8)) as db, db:
                 session = db.execute(
                     "SELECT user_id, expires_at FROM auth_sessions WHERE token_hash = ?",
                     (token_hash,),
                 ).fetchone()
                 if not session or session["expires_at"] <= now:
-                    db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+                    try:
+                        db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+                        db.commit()
+                    except sqlite3.OperationalError:
+                        pass
                     return None
                 user_id = session["user_id"]
                 SESSIONS[token] = (user_id, session["expires_at"])
-        with connect_db() as db:
-            return user_view(db.execute("SELECT id, email, role FROM users WHERE id = ?", (user_id,)).fetchone())
+        with closing(connect_db(timeout=8)) as db:
+            user = user_view(db.execute("SELECT id, email, role FROM users WHERE id = ?", (user_id,)).fetchone())
+        if user and user["email"].endswith("@ovara.device"):
+            return None
+        return user
 
     def require_user(self, role=None):
         user = self.current_user()
@@ -3591,6 +4660,10 @@ class OvaraHandler(BaseHTTPRequestHandler):
         return path, query
 
     def do_GET(self):
+        self._response_started = False
+        self._guard(self._route_get)
+
+    def _route_get(self):
         path, catalog_query = self._api_path_and_query(self.path)
         if path == "/api/health":
             return self.send_json(200, {"status": "ok", "prototype": True})
@@ -3637,7 +4710,6 @@ class OvaraHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "public, max-age=604800, immutable")
-            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
             return
@@ -3651,6 +4723,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": "Media source expired."})
                 if mode == "playlist":
                     return self.serve_media_proxy(token, source, source["url"])
+                if mode == "stream":
+                    return self.serve_media_stream(token, source)
                 if mode == "nested":
                     query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     encoded = (query.get("url") or [""])[0]
@@ -3679,7 +4753,11 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "Unsupported media track."})
                     if video_only and track:
                         return self.send_json(400, {"error": "Video-only mode cannot select a separate track."})
-                    return self.serve_media_transcode(token, source, video_only, track)
+                    try:
+                        height = int((query.get("h") or ["0"])[0])
+                    except ValueError:
+                        height = 0
+                    return self.serve_media_transcode(token, source, video_only, track, height)
         
         if path == "/api/catalog/facets":
             view = (catalog_query.get("view") or catalog_query.get("type") or ["live"])[0]
@@ -3691,142 +4769,55 @@ class OvaraHandler(BaseHTTPRequestHandler):
         if path in ("/api/recommendations/movies", "/api/recommendations/series"):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             title = (query.get("q") or query.get("title") or [""])[0].strip()
-            limit = int((query.get("limit") or ["12"])[0])
-            page = int((query.get("page") or ["1"])[0])
+            try:
+                limit = int((query.get("limit") or ["12"])[0])
+                page = int((query.get("page") or ["1"])[0])
+                if limit < 1 or page < 1:
+                    raise ValueError
+            except ValueError:
+                return self.send_json(400, {"error": "Page and limit must be positive integers."})
             genre = (query.get("genre") or [""])[0].strip()
             kind = "series" if path.endswith("/series") else "movie"
-            payload = None
             if not title:
-                try:
-                    payload = movie_recommendations.browse_shelves(
-                        kind, limit=max(4, min(limit, 40)), page=page, genre=genre,
-                    )
-                except Exception as error:
-                    page_size = max(4, min(limit, 40))
-
-                    def shelf_cards(rows):
-                        cards = []
-                        for row in rows:
-                            title = str(row["title"] or "")
-                            year_match = re.search(r"\b(?:19|20)\d{2}\b", title)
-                            cards.append({
-                                "content_id": row["id"],
-                                "title": title,
-                                "year": row["release_year"] or (year_match.group(0) if year_match else ""),
-                                "imdb_rating": row["imdb_rating"],
-                                "vote_average": row["tmdb_rating"],
-                                "rating_votes": row["rating_votes"],
-                                "popularity": row["popularity"],
-                                "overview": str(row["description"] or "")[:400],
-                                "poster_url": row["poster_url"] or "",
-                                "search_query": title,
-                            })
-                        return cards
-
-                    with connect_db() as db:
-                        _new_total, new_rows = fetch_catalog_page(
-                            db, content_type=kind, offset=(page - 1) * page_size, limit=page_size,
-                            category=genre,
-                        )
-                        _trend_total, trend_rows = fetch_catalog_page(
-                            db, content_type=kind, offset=page * page_size, limit=page_size,
-                            category=genre,
-                        )
-                    current_year = datetime.now().year
-                    payload = {
-                        "source": "catalog",
-                        "items": shelf_cards(new_rows),
-                        "rows": [
-                            {"id": "new", "title": "New", "year": current_year, "items": shelf_cards(new_rows)},
-                            {"id": "trending", "title": "Trending", "year": current_year - 1, "items": shelf_cards(trend_rows)},
-                        ],
-                        "note": (
-                            "TMDB is unavailable; showing matching local titles sorted by release year and available ratings. "
-                            + str(error)[:180]
-                        ),
-                    }
-            if title or not (payload or {}).get("items"):
-                tmdb_error = ""
-                tmdb_payload = None
-                try:
-                    if title and kind == "movie":
-                        tmdb_payload = movie_recommendations.similar_movies(title, limit=limit)
-                    elif kind == "movie" and not genre:
-                        tmdb_payload = movie_recommendations.movie_recommendations(limit=limit)
-                except Exception as error:
-                    tmdb_error = str(error)
-                    tmdb_payload = None
-                if tmdb_payload and tmdb_payload.get("items"):
-                    payload = tmdb_payload
-                else:
-                    with connect_db() as db:
-                        if genre and not title:
-                            _total, local_rows = fetch_catalog_page(
-                                db, content_type=kind, offset=0, limit=limit, category=genre,
-                            )
-                            payload = {
-                                "source": "catalog",
-                                "items": [
-                                    catalog_item_from_row(row, False) | {
-                                        "content_id": row["id"],
-                                        "year": row["release_year"],
-                                        "vote_average": row["tmdb_rating"],
-                                        "search_query": row["title"],
-                                    }
-                                    for row in local_rows
-                                ],
-                                "rows": [],
-                            }
-                        else:
-                            payload = catalog_movie_picks(db, limit, title) if kind == "movie" else catalog_series_picks(db, limit, title)
-                    if tmdb_error:
-                        payload["tmdb_note"] = tmdb_error[:180]
-            if not title and payload is not None:
                 page_size = max(4, min(limit, 40))
-                with connect_db() as db:
-                    _recent_total, recent_rows = fetch_catalog_page(
-                        db,
-                        content_type=kind,
-                        offset=(page - 1) * page_size,
-                        limit=page_size,
-                        category=genre,
-                        sort="recent",
-                    )
-                recent_items = [
-                    catalog_item_from_row(row, False) | {
-                        "content_id": row["id"],
-                        "year": row["release_year"],
-                        "vote_average": row["tmdb_rating"],
-                        "search_query": row["title"],
-                    }
-                    for row in recent_rows
-                ]
-                payload["rows"] = [
-                    row for row in (payload.get("rows") or []) if row.get("id") != "recent"
-                ]
-                if recent_items:
-                    payload["rows"].append({
-                        "id": "recent",
-                        "title": "Recently Added",
-                        "sort": "Newest additions to Ovara+",
-                        "items": recent_items,
-                    })
-            if payload and payload.get("items"):
-                with connect_db() as db:
-                    attach_catalog_ids(db, payload.get("items") or [], kind)
-                    for row in payload.get("rows") or []:
-                        attach_catalog_ids(db, row.get("items") or [], kind)
-                    if isinstance(payload.get("hero"), dict):
-                        attach_catalog_ids(db, [payload["hero"]], kind)
-            return self.send_json(200, payload or {"items": [], "rows": []})
+                with closing(connect_db(timeout=8)) as db:
+                    verified_items = verified_vod_shelf(db, kind, page_size, page, genre)
+                trending_row = vod_catalog_shelf(
+                    kind, page_size, page, genre, "trending", "Trending now",
+                    "Most watched right now",
+                )
+                new_row = vod_catalog_shelf(
+                    kind, page_size, page, genre, "new", "New releases",
+                    "Freshly added this year",
+                )
+                rows = [new_row, trending_row]
+                if verified_items:
+                    rows.append({"id": "verified", "title": "Explore by genre",
+                                 "sort": "Titles with verified genre tags", "items": verified_items})
+                return self.send_json(200, {"source": "catalog", "items": trending_row["items"], "rows": rows})
+            with closing(connect_db()) as db:
+                _total, local_rows = fetch_catalog_page(
+                    db, content_type=kind, query=title, limit=limit, category=genre, curated=True,
+                )
+            items = [catalog_item_from_row(row, False) | {
+                "content_id": row["id"], "year": row["release_year"],
+                "vote_average": row["tmdb_rating"], "search_query": row["title"],
+            } for row in local_rows]
+            return self.send_json(200, {"source": "catalog", "items": items, "rows": []})
         if path == "/api/catalog":
             user = self.current_user()
             view = (catalog_query.get("view") or catalog_query.get("type") or ["live"])[0]
-            offset = int((catalog_query.get("offset") or ["0"])[0])
-            limit = int((catalog_query.get("limit") or ["30"])[0])
+            try:
+                offset = int((catalog_query.get("offset") or ["0"])[0])
+                limit = int((catalog_query.get("limit") or ["30"])[0])
+                if offset < 0 or limit < 1:
+                    raise ValueError
+            except ValueError:
+                return self.send_json(400, {"error": "Offset must be non-negative and limit must be a positive integer."})
             search = (catalog_query.get("q") or catalog_query.get("search") or [""])[0].strip()
             country = normalize_country((catalog_query.get("country") or [""])[0].strip())
             category = (catalog_query.get("category") or [""])[0].strip()
+            sort = (catalog_query.get("sort") or [""])[0].strip()
             prefer_country = normalize_country((catalog_query.get("prefer_country") or [""])[0].strip())
             content_type, radio_only, live_tv_only = catalog_view_filters(view)
             is_admin = bool(user and user["role"] == "admin")
@@ -3841,6 +4832,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         subscription and subscription["status"] == "active" and subscription["expires_at"] > now_iso()
                     )
             with connect_db() as db:
+                page_info = {}
                 total, rows = fetch_catalog_page(
                     db,
                     content_type=content_type,
@@ -3850,9 +4842,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     country=country,
                     category=category,
                     prefer_country=prefer_country or country,
-                    admin=is_admin,
+                    admin=is_admin and content_type not in ("movie", "series"),
                     radio_only=radio_only,
                     live_tv_only=live_tv_only,
+                    sort=sort,
+                    curated=content_type in ("movie", "series"),
+                    page_info=page_info,
                 )
                 items = [catalog_item_from_row(row, active) for row in rows]
                 leak = 0
@@ -3879,45 +4874,78 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     },
                     "B",
                 )
-            return self.send_json(200, {"items": items, "total": total, "offset": offset, "limit": limit})
+            return self.send_json(200, {
+                "items": items, "total": page_info.get("total_items", total),
+                "pagination_slots": page_info.get("pagination_slots", total),
+                "offset": offset, "limit": limit,
+            })
         if path == "/api/i18n":
             lang = (catalog_query.get("lang") or [self.headers.get("Accept-Language") or "en"])[0]
             return self.send_json(200, ui_i18n.pack(lang))
+        if path == "/api/metadata/tvmaze":
+            try:
+                offset = int((catalog_query.get("offset") or ["0"])[0])
+                if offset < 0 or offset > 9223372036854775807:
+                    raise ValueError
+            except ValueError:
+                return self.send_json(400, {"error": "Offset must be a non-negative integer."})
+            with connect_db() as db:
+                total = db.execute("SELECT COUNT(*) FROM tvmaze_metadata").fetchone()[0]
+                rows = db.execute(
+                    "SELECT * FROM tvmaze_metadata ORDER BY tvmaze_id LIMIT 100 OFFSET ?", (offset,)
+                ).fetchall()
+            return self.send_json(200, {
+                "source": "TVmaze", "source_url": "https://www.tvmaze.com/",
+                "license": "CC BY-SA 4.0", "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                "total": total, "offset": offset, "limit": 100,
+                "items": [{**dict(row), "genres": json.loads(row["genres_json"])} for row in rows],
+            })
         if path == "/api/pricing":
             country = (catalog_query.get("country") or [detect_client_country(self) or "US"])[0]
             return self.send_json(200, pricing.plan_prices(country))
         if path in ("/api/pricing/all", "/api/pricing/countries"):
             return self.send_json(200, {"plans": pricing.all_country_prices()})
+        if path == "/api/admin/content":
+            user = self.require_user("admin")
+            if not user:
+                return
+            query = (catalog_query.get("q") or [""])[0].strip()[:160]
+            where = "WHERE title LIKE ? OR country LIKE ? OR content_type LIKE ?" if query else ""
+            params = [f"%{query}%"] * 3 if query else []
+            with closing(connect_db()) as db:
+                total = db.execute(f"SELECT COUNT(*) FROM content {where}", params).fetchone()[0]
+                rows = db.execute(
+                    f"SELECT * FROM content {where} ORDER BY title COLLATE NOCASE LIMIT 50", params
+                ).fetchall()
+            return self.send_json(200, {
+                "items": [catalog_item_from_row(row, True) for row in rows], "total": total,
+            })
         if path.startswith("/api/content/") and path.endswith("/about"):
             user = self.require_user()
             if not user:
                 return
             content_id = unquote(path[len("/api/content/"): -len("/about")]).strip("/")
-            with connect_db() as db:
+            with closing(connect_db()) as db:
                 row = db.execute(
-                    """SELECT id, title, description, content_type, release_year, imdb_rating
+                    """SELECT id, title, description, content_type, release_year, metadata_source, metadata_status
                        FROM content WHERE id = ? AND enabled = 1""",
                     (content_id,),
                 ).fetchone()
+                imdb_id = verified_imdb_id(db, row) if row else ""
             if not row or row["content_type"] not in ("movie", "series"):
                 return self.send_json(404, {"error": "Title not found."})
-            title = re.sub(r"\s*\(\d{4}\)\s*$", "", str(row["title"] or "")).strip()
-            year_match = re.search(r"\((\d{4})\)\s*$", str(row["title"] or ""))
-            year = row["release_year"] or (year_match.group(1) if year_match else "")
+            if not imdb_id:
+                return self.send_json(200, {"imdb": None, "plot": str(row["description"] or "")[:800]})
             try:
-                info = omdb_browse.about_title(title, year)
-            except Exception:
-                info = {"imdb": None, "plot": ""}
+                info = omdb_browse.about_imdb_id(imdb_id, row["content_type"])
+            except (OSError, ValueError, TypeError) as error:
+                self.log_error("IMDb metadata lookup failed (%s)", type(error).__name__)
+                info = vod_catalog.about(imdb_id, row["content_type"])
+                if not info:
+                    return self.send_json(502, {"error": "IMDb metadata is temporarily unavailable."})
             plot = info.get("plot") or str(row["description"] or "")
-            imdb_rating = _metadata_score(info.get("imdb"), 10)
-            if imdb_rating is not None:
-                with connect_db() as db:
-                    db.execute(
-                        "UPDATE content SET imdb_rating = ? WHERE id = ? AND imdb_rating IS NULL",
-                        (imdb_rating, content_id),
-                    )
             return self.send_json(200, {
-                "imdb": info.get("imdb") or (str(row["imdb_rating"]) if row["imdb_rating"] is not None else None),
+                "imdb": info.get("imdb"),
                 "plot": plot[:800],
             })
         if path.startswith("/api/content/") and path.endswith("/episodes"):
@@ -3925,9 +4953,11 @@ class OvaraHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             content_id = unquote(path[len("/api/content/"): -len("/episodes")]).strip("/")
-            with connect_db() as db:
+            with closing(connect_db()) as db:
                 row = db.execute(
-                    "SELECT id, title, servers_json, content_type FROM content WHERE id = ? AND enabled = 1",
+                    """SELECT id, title, servers_json, content_type, genres_json,
+                              metadata_source, metadata_status, tmdb_id
+                       FROM content WHERE id = ? AND enabled = 1""",
                     (content_id,),
                 ).fetchone()
             if not row or row["content_type"] != "series":
@@ -3938,29 +4968,40 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 saved = []
             show_id = ""
             for server in saved:
-                if isinstance(server, dict) and str(server.get("provider") or "").lower() == "tvmaze":
+                if (isinstance(server, dict) and str(server.get("provider") or "").lower() == "tvmaze"
+                        and row["id"] == "vod-tvmaze-" + str(server.get("ref") or "")):
                     show_id = str(server.get("ref") or "")
                     break
-            if not show_id and str(row["id"]).startswith("vod-tvmaze-"):
-                show_id = row["id"].replace("vod-tvmaze-", "", 1)
             if not show_id:
-                show_id = fetch_tvmaze_show_id(row["title"])
-            if not show_id:
-                seasons = {}
-                for server in saved:
-                    if not isinstance(server, dict):
-                        continue
-                    s = int(server.get("se") or 1)
-                    e = int(server.get("ep") or 1)
-                    seasons.setdefault(s, []).append({"season": s, "episode": e, "title": f"S{s:02d}E{e:02d}"})
-                flat = [ep for eps in seasons.values() for ep in eps]
-                return self.send_json(200, {"episodes": flat or [{"season": 1, "episode": 1, "title": row["title"]}]})
-            try:
-                episodes = fetch_tvmaze_episodes(show_id)
-            except ValueError as error:
-                return self.send_json(502, {"error": str(error)})
-            if not episodes:
-                episodes = [{"season": 1, "episode": 1, "title": row["title"]}]
+                imdb_id = ""
+                if row["id"].startswith("vod-imdb-"):
+                    imdb_id = row["id"][len("vod-imdb-"):]
+                if imdb_id:
+                    episodes = vod_catalog.episodes(imdb_id)
+                else:
+                    seasons = {}
+                    for server in saved:
+                        if not isinstance(server, dict):
+                            continue
+                        try:
+                            s = int(server["se"])
+                            e = int(server["ep"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if s < 1 or e < 1:
+                            continue
+                        entry = {"season": s, "episode": e, "title": f"S{s:02d}E{e:02d}"}
+                        if entry not in seasons.setdefault(s, []):
+                            seasons[s].append(entry)
+                    flat = [ep for eps in seasons.values() for ep in eps]
+                    episodes = sorted(flat, key=lambda episode: (episode["season"], episode["episode"]))
+            else:
+                try:
+                    episodes = fetch_tvmaze_episodes(show_id)
+                except ValueError as error:
+                    return self.send_json(502, {"error": str(error)})
+            tags = catalog_metadata.verified_genre_tags(dict(row))
+            episodes = [{**episode, "tags": tags} for episode in episodes]
             return self.send_json(200, {"episodes": episodes})
         if path.startswith("/api/content/") and not path.endswith("/play"):
             user = self.current_user()
@@ -3984,43 +5025,35 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     row
                     and row["content_type"] in ("movie", "series")
                     and db.execute(
-                        f"SELECT {PLAYABLE_VOD_SOURCE_SQL} FROM content WHERE id = ?",
+                        f"SELECT ({PLAYABLE_VOD_SOURCE_SQL}) AND ({IMDB_IDENTIFIED_VOD_SQL}) FROM content WHERE id = ?",
                         (content_id,),
                     ).fetchone()[0]
                 )
             if not row or (not is_admin and not row["enabled"]):
                 return self.send_json(404, {"error": "Title not found."})
-            if not is_admin and row["content_type"] in ("movie", "series") and (
-                not row["tmdb_id"] or not has_playable_vod_source
-            ):
+            if not is_admin and row["content_type"] in ("movie", "series") and not has_playable_vod_source:
                 return self.send_json(404, {"error": "Title not found."})
             return self.send_json(200, catalog_item_from_row(row, active))
         if path == "/api/bootstrap":
             user = self.current_user()
             with connect_db() as db:
                 is_admin = bool(user and user["role"] == "admin")
-                paginated = vod_catalog_size(db) > VOD_PAGINATION_THRESHOLD
+                paginated = db.execute(
+                    "SELECT COUNT(*) FROM content" + ("" if is_admin else " WHERE enabled = 1")
+                ).fetchone()[0] > VOD_PAGINATION_THRESHOLD
                 content_query = "SELECT * FROM content"
                 content_params = []
                 if not is_admin:
                     content_query += " WHERE enabled = 1"
                 if paginated:
-                    connector = " AND " if "WHERE" in content_query else " WHERE "
-                    content_query += connector + "content_type = 'live'"
-                elif not is_admin:
-                    content_query += f""" AND (
+                    content_query += " WHERE 0" if is_admin else " AND 0"
+                else:
+                    content_query += (" WHERE " if is_admin else " AND ") + f"""(
                         content_type NOT IN ('movie', 'series')
                         OR (
-                            tmdb_id IS NOT NULL
-                            AND {PLAYABLE_VOD_SOURCE_SQL}
-                            AND LOWER(COALESCE(category, '')) != 'archive'
-                            AND release_year >= 2000
-                            AND release_year <= ?
-                            AND rating_votes >= 500
-                            AND MAX(COALESCE(tmdb_rating, 0), COALESCE(imdb_rating, 0)) >= 6
+                            enabled = 1 AND {PLAYABLE_VOD_SOURCE_SQL} AND {IMDB_IDENTIFIED_VOD_SQL}
                         )
                     )"""
-                    content_params.append(datetime.now().year + 1)
                 content = db.execute(
                     content_query + " ORDER BY content_type, country, title",
                     content_params,
@@ -4033,20 +5066,13 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         content_counts[count_row["content_type"]] = count_row["count"]
                     elif count_row["content_type"] == "live":
                         content_counts["live"] = count_row["count"]
-                if not is_admin:
-                    for kind in ("movie", "series"):
-                        content_counts[kind] = db.execute(
-                            f"""SELECT COUNT(*) FROM content
-                                WHERE enabled = 1 AND content_type = ?
-                                  AND tmdb_id IS NOT NULL
-                                  AND {PLAYABLE_VOD_SOURCE_SQL}
-                                  AND LOWER(COALESCE(category, '')) != 'archive'
-                                  AND release_year >= 2000
-                                  AND release_year <= ?
-                                  AND rating_votes >= 500
-                                  AND MAX(COALESCE(tmdb_rating, 0), COALESCE(imdb_rating, 0)) >= 6""",
-                            (kind, datetime.now().year + 1),
-                        ).fetchone()[0]
+                for kind in ("movie", "series"):
+                    content_counts[kind] = db.execute(
+                        f"""SELECT COUNT(*) FROM content
+                            WHERE enabled = 1 AND content_type = ?
+                              AND {PLAYABLE_VOD_SOURCE_SQL} AND {IMDB_IDENTIFIED_VOD_SQL}""",
+                        (kind,),
+                    ).fetchone()[0]
                 content_counts["radio"] = section_catalog_count(db, "radio")
                 content_counts["live"] = section_catalog_count(db, "live")
                 content_counts["total"] = (
@@ -4119,13 +5145,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "content_counts": content_counts,
                 "catalog_mode": catalog_mode,
                 "plans": PLANS,
+                "payment_rails": enabled_payment_rails(),
                 "pricing": pricing.plan_prices(local_country or "US"),
                 "i18n": ui_i18n.pack(accept_lang),
                 "languages": ui_i18n.languages(),
                 "subscription": remaining,
                 "pairing_code": pairing,
                 "devices": devices,
-                "demo": True,
+                "demo": DEMO_MODE,
                 "deploy_sync": deploy_sync,
                 "catalog_sources": catalog_sources.catalog_source_summary(),
                 "local_country": local_country,
@@ -4148,14 +5175,19 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     return self.send_json(502, {"error": "No playable stream was found for this title yet."})
                 return self.send_json(200, {"servers": renumber_playback_servers(playable)})
             play_qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            play_se = max(1, int((play_qs.get("se") or ["1"])[0] or 1))
-            play_ep = max(1, int((play_qs.get("ep") or ["1"])[0] or 1))
-            with connect_db() as db:
+            try:
+                play_se = int((play_qs.get("se") or ["1"])[0])
+                play_ep = int((play_qs.get("ep") or ["1"])[0])
+                if play_se < 1 or play_ep < 1:
+                    raise ValueError
+            except ValueError:
+                return self.send_json(400, {"error": "Season and episode must be positive integers."})
+            with closing(connect_db()) as db:
                 play_sql = "SELECT title, servers_json, content_type, tmdb_id FROM content WHERE id = ? AND enabled = 1"
                 if user["role"] != "admin":
                     play_sql += f""" AND (
                         content_type NOT IN ('movie', 'series')
-                        OR (tmdb_id IS NOT NULL AND {PLAYABLE_VOD_SOURCE_SQL})
+                        OR (({PLAYABLE_VOD_SOURCE_SQL}) AND ({IMDB_IDENTIFIED_VOD_SQL}))
                     )"""
                 row = db.execute(play_sql, (content_id,)).fetchone()
                 if user["role"] != "admin":
@@ -4171,7 +5203,35 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 saved_servers = json.loads(row["servers_json"] or "[]")
             except (TypeError, json.JSONDecodeError):
                 return self.send_json(502, {"error": "The saved stream data is invalid."})
-            servers = resolve_saved_playback_servers(saved_servers)
+            if row["content_type"] == "series":
+                episode_servers = []
+                provider_servers = []
+                for server in saved_servers:
+                    if not isinstance(server, dict):
+                        continue
+                    if str(server.get("provider") or "").lower() == "embed" and server.get("ref"):
+                        stamped = dict(server)
+                        stamped["se"] = play_se
+                        stamped["ep"] = play_ep
+                        stamped["url"] = vod_catalog.embed_url(
+                            str(server.get("host") or ""), str(server["ref"]), "series", play_se, play_ep
+                        )
+                        episode_servers.append(stamped)
+                        provider_servers.append(stamped)
+                        continue
+                    try:
+                        matches = int(server.get("se", 0)) == play_se and int(server.get("ep", 0)) == play_ep
+                    except (TypeError, ValueError):
+                        matches = False
+                    if matches:
+                        episode_servers.append(server)
+                    if matches or (server.get("provider") == "moviebox" and server.get("ref")
+                                   and not server.get("se") and not server.get("ep")):
+                        provider_servers.append(server)
+            else:
+                episode_servers = saved_servers
+                provider_servers = saved_servers
+            servers = resolve_saved_playback_servers(episode_servers)
             if servers:
                 return self.send_json(200, {"servers": renumber_playback_servers(servers)})
             if content_is_live_stream(content_id, row["content_type"]):
@@ -4181,6 +5241,15 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         continue
                     source_url = server_playback_url(server)
                     if not source_url:
+                        continue
+                    if is_youtube_page_url(source_url):
+                        # YouTube pages are HTML with SAMEORIGIN framing, so they
+                        # only work as an embed frame, never through the proxy.
+                        direct.append({
+                            "name": f"Server {index}",
+                            "url": youtube_embed_url(source_url),
+                            "embed": True,
+                        })
                         continue
                     try:
                         direct.append(
@@ -4212,7 +5281,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                         seen_playback.add(key)
                     collected.append(playable)
 
-            for server in saved_servers:
+            for server in provider_servers:
                 if not isinstance(server, dict):
                     continue
                 try:
@@ -4226,9 +5295,10 @@ class OvaraHandler(BaseHTTPRequestHandler):
                             detail=server.get("detail"),
                             host=server.get("host"),
                             title=row["title"],
+                            strict_episode=row["content_type"] == "series",
                         )
                         if detail_path and not server.get("detail"):
-                            with connect_db() as db:
+                            with closing(connect_db()) as db:
                                 for entry in saved_servers:
                                     if (
                                         isinstance(entry, dict)
@@ -4250,7 +5320,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 except Exception as error:
                     errors.append(str(error))
                     continue
-            if row["content_type"] in ("movie", "series"):
+            if row["content_type"] == "movie":
                 try:
                     absorb(streams_for_title(row["title"]))
                 except Exception:
@@ -4259,6 +5329,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"servers": renumber_playback_servers(collected[:16])})
             if errors:
                 return self.send_json(502, {"error": errors[-1]})
+            if row["content_type"] == "series":
+                return self.send_json(502, {"error": "No playable source is available for this episode."})
             try:
                 servers = resolve_drama_channel(content_id)
                 return self.send_json(200, {"servers": servers})
@@ -4268,7 +5340,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
             user = self.require_user()
             if not user:
                 return
-            with closing(connect_db()) as db, db:
+            with connect_db() as db:
+                referral_code = referral_code_for_user(db, user["id"]) if user["role"] == "subscriber" else ""
                 subscription = db.execute(
                     "SELECT * FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1", (user["id"],)
                 ).fetchone()
@@ -4296,6 +5369,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "devices": devices,
                 "invoices": [dict(row) for row in invoices],
                 "payments": [dict(row) for row in payments],
+                "referral_code": referral_code,
             })
         if path == "/api/admin/subscribers":
             if not self.require_user("admin"):
@@ -4427,10 +5501,41 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "post": "/api/admin/catalog/vod-bulk-sync",
                 "status": "/api/admin/catalog/vod-bulk-status",
             })
+        if path == "/api/admin/catalog/vod-catalog-status":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                summary_raw = sync_state_get(db, "vod_catalog_sync_last_summary", "")
+                summary = None
+                if summary_raw:
+                    try:
+                        summary = json.loads(summary_raw)
+                    except json.JSONDecodeError:
+                        summary = {"raw": summary_raw}
+                return self.send_json(200, {
+                    "running": VOD_CATALOG_SYNC_LOCK.locked(),
+                    "last_at": sync_state_get(db, "vod_catalog_sync_last_at", ""),
+                    "last_error": sync_state_get(db, "vod_catalog_sync_last_error", ""),
+                    "last_summary": summary,
+                    "refresh_minutes": VOD_CATALOG_REFRESH_MINUTES,
+                    "embed_hosts": list(vod_catalog.embed_hosts()),
+                })
+        if path == "/api/admin/catalog/vod-catalog-sync":
+            return self.send_json(405, {
+                "error": "Use POST to start a live catalog sync.",
+                "post": "/api/admin/catalog/vod-catalog-sync",
+                "status": "/api/admin/catalog/vod-catalog-status",
+            })
         if path == "/api/admin/catalog/metadata-status":
             user = self.require_user("admin")
             if not user:
                 return
+            try:
+                verified_metadata_scripts()
+                configured = True
+            except RuntimeError:
+                configured = False
             with connect_db() as db:
                 summary_raw = sync_state_get(db, "vod_metadata_sync_last_summary", "")
                 try:
@@ -4438,12 +5543,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 except json.JSONDecodeError:
                     summary = {"raw": summary_raw}
                 return self.send_json(200, {
-                    "configured": bool(movie_recommendations._api_key()),
-                    "running": sync_state_get(db, "vod_metadata_sync_running", "0") == "1",
+                    "configured": configured,
+                    "running": VOD_METADATA_SYNC_LOCK.locked(),
                     "last_at": sync_state_get(db, "vod_metadata_sync_last_at", ""),
                     "last_error": sync_state_get(db, "vod_metadata_sync_last_error", ""),
                     "last_summary": summary,
-                    **vod_metadata_counts(db),
+                    "verified": db.execute(
+                        f"SELECT COUNT(*) FROM content WHERE enabled=1 AND ({IMDB_IDENTIFIED_VOD_SQL})"
+                    ).fetchone()[0],
                 })
         if path == "/api/admin/catalog/metadata-sync":
             return self.send_json(405, {
@@ -4456,6 +5563,10 @@ class OvaraHandler(BaseHTTPRequestHandler):
         self.serve_static(path)
 
     def do_POST(self):
+        self._response_started = False
+        self._guard(self._route_post)
+
+    def _route_post(self):
         if not self.check_origin():
             return self.send_json(403, {"error": "Origin not allowed."})
         path, _catalog_query = self._api_path_and_query(self.path)
@@ -4483,36 +5594,83 @@ class OvaraHandler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self.send_json(400, {"error": str(error)})
             return self.send_json(200, {"ok": True, "outcome": outcome})
+        if path == "/api/webhooks/btcpay":
+            if not BTCPAY_WEBHOOK_SECRET:
+                return self.send_json(503, {"error": "BTCPay webhook verification is not configured."})
+            try:
+                raw_body = self.read_raw_body()
+            except ValueError:
+                return self.send_json(413, {"error": "Webhook request is too large."})
+            signature = self.headers.get("BTCPay-Sig", "")
+            if not verify_btcpay_signature(raw_body, signature, BTCPAY_WEBHOOK_SECRET):
+                return self.send_json(401, {"error": "Invalid BTCPay webhook signature."})
+            try:
+                event = json.loads(raw_body)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return self.send_json(400, {"error": "Invalid webhook JSON."})
+            if not isinstance(event, dict):
+                return self.send_json(400, {"error": "Webhook body must be an object."})
+            try:
+                outcome = apply_btcpay_event(event)
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+            return self.send_json(200, {"ok": True, "outcome": outcome})
         try:
             max_body_bytes = 256 * 1024 * 1024 if path == "/api/admin/catalog/import" else 65536
             data = self.read_json(max_body_bytes)
         except (ValueError, json.JSONDecodeError):
             return self.send_json(400, {"error": "Invalid request body."})
-        if path == "/api/auth/register":
-            return self.send_json(403, {"error": "Accounts are created from this device automatically. Use a device code to share a plan."})
-            email = str(data.get("email", "")).strip().lower()
-            username = str(data.get("username", "")).strip().lower()
-            password = str(data.get("password", ""))
-            if len(email) > 254 or "@" not in email or not re.fullmatch(r"[a-z0-9_]{3,32}", username) or len(password) < 10:
-                return self.send_json(400, {"error": "Use a valid email, a 3–32 character username, and a password of at least 10 characters."})
+        if path == "/api/auth/password-reset/request":
+            if not reset_email_configured():
+                return self.send_json(503, {"error": "Password reset email is not configured. Please contact support."})
+            email = data.get("email")
+            if not isinstance(email, str) or len(email) > 254:
+                return self.send_json(400, {"error": "Enter a valid email address."})
+            request_password_reset(email)
+            return self.send_json(200, {"ok": True, "message": "If that account exists, a reset link will be sent."})
+        if path == "/api/auth/password-reset/complete":
             try:
-                with connect_db() as db:
-                    cursor = db.execute(
-                        "INSERT INTO users (email, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                        (email, username, password_hash(password), now_iso()),
-                    )
-                    user = {"id": cursor.lastrowid, "email": email, "role": "subscriber"}
-            except sqlite3.IntegrityError:
-                return self.send_json(409, {"error": "That email or username is already in use."})
+                complete_password_reset(data.get("token"), data.get("password"))
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+            return self.send_json(200, {"ok": True})
+        if path == "/api/auth/register":
+            if not reset_email_configured():
+                return self.send_json(503, {"error": "Email verification is not configured. Please contact support."})
+            try:
+                begin_registration(data.get("email"), data.get("password"), data.get("referral_code", ""))
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+            except RuntimeError as error:
+                return self.send_json(503, {"error": str(error)})
+            return self.send_json(200, {"ok": True, "message": "If this address is eligible, a verification code has been sent."})
+        if path == "/api/auth/register/verify":
+            try:
+                user = finish_registration(data.get("email"), data.get("code"))
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
             return self.start_session(user)
         if path == "/api/auth/login":
             identity = str(data.get("identity", "")).strip().lower()
             password = str(data.get("password", ""))
             remember = data.get("remember") is True
-            with connect_db() as db:
-                row = db.execute("SELECT * FROM users WHERE email = ? OR username = ?", (identity, identity)).fetchone()
-            if not row or not verify_password(password, row["password_hash"]):
+            if len(identity) > 254 or len(password) > 1024:
                 return self.send_json(401, {"error": "Email or password is incorrect."})
+            now = time.time()
+            with closing(connect_db(timeout=8)) as db:
+                if identity == "admin":
+                    row = db.execute("SELECT * FROM users WHERE username = 'admin' AND role = 'admin'").fetchone()
+                else:
+                    row = db.execute("SELECT * FROM users WHERE email = ? AND email NOT LIKE '%@ovara.device'", (identity,)).fetchone()
+                identity_hash = hashlib.sha256((row["email"].lower() if row else identity).encode()).hexdigest()
+                recent = db.execute("SELECT COUNT(*) FROM login_attempts WHERE identity_hash = ?", (identity_hash,)).fetchone()[0]
+                total = db.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0]
+            if recent >= 10 or total >= 1000:
+                return self.send_json(429, {"error": "Too many sign-in attempts. Please try again later."})
+            if not row or not verify_password(password, row["password_hash"]):
+                best_effort_write(lambda: _record_login_attempt(identity_hash, now))
+                return self.send_json(401, {"error": "Email or password is incorrect."})
+            best_effort_write(lambda: _record_login_attempt(identity_hash, now, clear=True))
             return self.start_session(user_view(row), remember)
         if path == "/api/auth/logout":
             cookie = self.headers.get("Cookie", "")
@@ -4525,6 +5683,47 @@ class OvaraHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True}, {
                 "Set-Cookie": f"ovara_session=; {self.session_cookie_suffix(0)}"
             })
+        if path == "/api/payments/btcpay/checkout":
+            user = self.require_user()
+            if not user:
+                return
+            plan_key = data.get("plan")
+            plan = PLANS.get(plan_key) if isinstance(plan_key, str) else None
+            if not plan:
+                return self.send_json(400, {"error": "Choose a valid subscription plan."})
+            if not btcpay_configured() or "btcpay" not in PAYMENT_RAILS:
+                return self.send_json(503, {
+                    "error": "Bitcoin payments are not configured. Set the BTCPay URL, store id, API key, and webhook secret on the server."
+                })
+            order_id = secrets.token_urlsafe(24)
+            with closing(connect_db()) as db, db:
+                db.execute(
+                    """INSERT INTO payment_orders
+                       (id, user_id, plan_key, amount, currency, status, provider, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'creating', 'btcpay', ?)""",
+                    (order_id, user["id"], plan_key, plan["checkout_amount"], BTCPAY_INVOICE_CURRENCY, now_iso()),
+                )
+            redirect_url = f"{PUBLIC_URL}/?paid=1" if PUBLIC_URL else ""
+            try:
+                invoice_id, checkout_link = create_btcpay_invoice(order_id, plan_key, plan, redirect_url)
+            except urllib.error.HTTPError:
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'failed' WHERE id = ?", (order_id,))
+                return self.send_json(502, {"error": "BTCPay rejected invoice creation. Check the server configuration."})
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
+                return self.send_json(502, {
+                    "error": "BTCPay did not confirm invoice creation. Check the BTCPay dashboard before retrying."
+                })
+            with closing(connect_db()) as db, db:
+                db.execute(
+                    """UPDATE payment_orders
+                       SET status = 'pending', provider_link_id = ?, checkout_url = ?
+                       WHERE id = ?""",
+                    (invoice_id, checkout_link, order_id),
+                )
+            return self.send_json(200, {"ok": True, "order_id": order_id, "checkout_url": checkout_link})
         if path == "/api/payments/nardopay/checkout":
             user = self.require_user()
             if not user:
@@ -4538,12 +5737,9 @@ class OvaraHandler(BaseHTTPRequestHandler):
             endpoint = urlparse(NARDOPAY_CREATE_PAYMENT_LINK_URL)
             webhook = valid_public_url(NARDOPAY_WEBHOOK_URL, allowed_schemes=("https",))
             if (
-                not NARDOPAY_API_KEY
-                or NARDOPAY_API_KEY == "YOUR_API_KEY_HERE"
-                or not NARDOPAY_WEBHOOK_SECRET
-                or NARDOPAY_WEBHOOK_SECRET == "YOUR_WEBHOOK_SIGNING_SECRET_HERE"
+                not nardopay_configured()
                 or endpoint.scheme != "https"
-                or endpoint.hostname.lower() != "mczqwqsvumfsneoknlep.supabase.co"
+                or (endpoint.hostname or "").lower() != "mczqwqsvumfsneoknlep.supabase.co"
                 or endpoint.username
                 or endpoint.password
                 or endpoint.path != "/functions/v1/create-payment-link-api"
@@ -4561,13 +5757,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     """INSERT INTO payment_orders
                        (id, user_id, plan_key, amount, currency, status, created_at)
                        VALUES (?, ?, ?, ?, ?, 'creating', ?)""",
-                    (order_id, user["id"], plan_key, plan["amount"], plan["currency"], created_at),
+                    (order_id, user["id"], plan_key, plan["checkout_amount"], plan["currency"], created_at),
                 )
             payload = {
                 "link_type": "payment",
                 "product_name": f"Ovara+ {plan['label']} subscription",
                 "amount_mode": "fixed",
-                "amount": plan["amount"],
+                "amount": plan["checkout_amount"],
+                "currency": plan["currency"],
                 "description": f"{plan['label']} Ovara+ access for up to {plan['seats']} devices",
                 "metadata": {"order_id": order_id, "user_id": str(user["id"]), "plan_key": plan_key},
                 "webhook_url": webhook,
@@ -4776,25 +5973,32 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     return self.send_json(409, {"error": "VOD bulk sync is already running."})
             threading.Thread(target=run_vod_bulk_catalog_sync, name="vod-bulk-sync-admin", daemon=True).start()
             return self.send_json(202, {"ok": True, "status": "started"})
+        if path == "/api/admin/catalog/vod-catalog-sync":
+            user = self.require_user("admin")
+            if not user:
+                return
+            if VOD_CATALOG_SYNC_LOCK.locked():
+                return self.send_json(409, {"error": "A live catalog sync is already running."})
+            threading.Thread(target=run_vod_catalog_sync, name="vod-catalog-sync-admin", daemon=True).start()
+            return self.send_json(202, {"ok": True, "status": "started"})
         if path == "/api/admin/catalog/metadata-sync":
             user = self.require_user("admin")
             if not user:
                 return
-            if not movie_recommendations._api_key():
-                return self.send_json(503, {
-                    "error": "Set OVARA_TMDB_API_KEY in the server .env file before classifying titles.",
-                })
+            try:
+                paths = verified_metadata_scripts()
+            except RuntimeError as error:
+                return self.send_json(503, {"error": str(error)})
             if not VOD_METADATA_SYNC_LOCK.acquire(blocking=False):
                 return self.send_json(409, {"error": "Metadata classification is already running."})
             with connect_db() as db:
-                if sync_state_get(db, "vod_metadata_sync_running", "0") == "1":
-                    VOD_METADATA_SYNC_LOCK.release()
-                    return self.send_json(409, {"error": "Metadata classification is already running."})
                 sync_state_set(db, "vod_metadata_sync_running", "1")
+                sync_state_set(db, "vod_metadata_sync_last_error", "")
                 db.commit()
             try:
                 threading.Thread(
-                    target=run_vod_metadata_sync,
+                    target=run_verified_metadata_sync,
+                    args=(paths,),
                     name="vod-metadata-sync-admin",
                     daemon=True,
                 ).start()
@@ -4824,37 +6028,9 @@ class OvaraHandler(BaseHTTPRequestHandler):
             threading.Thread(target=run_deploy_catalog_sync, name="deploy-catalog-sync", daemon=True).start()
             return self.send_json(202, {"ok": True, "status": "started"})
         if path == "/api/device/claim":
-            fingerprint = str(data.get("fingerprint") or "")
-            label = str(data.get("label") or "This device")
-            try:
-                with connect_db() as db:
-                    user = claim_device_user(db, fingerprint, client_ip(self), label)
-            except ValueError as error:
-                return self.send_json(400, {"error": str(error)})
-            return self.start_session(user, remember=True)
+            return self.send_json(410, {"error": "Please sign in with your email and password."})
         if path == "/api/device/pair":
-            user = self.require_user()
-            if not user:
-                return
-            code = str(data.get("code") or "").strip().upper()
-            if len(code) < 4:
-                return self.send_json(400, {"error": "Enter the device code from Account."})
-            with connect_db() as db:
-                owner_sub = db.execute(
-                    "SELECT * FROM subscriptions WHERE pairing_code = ? AND status = 'active' ORDER BY expires_at DESC LIMIT 1",
-                    (code,),
-                ).fetchone()
-                if not owner_sub or owner_sub["expires_at"] <= now_iso():
-                    return self.send_json(404, {"error": "That device code is not active."})
-                seats = int(owner_sub["seats"] or PLANS.get(owner_sub["plan_key"], {}).get("seats", 4))
-                used = db.execute("SELECT COUNT(*) FROM devices WHERE user_id = ?", (owner_sub["user_id"],)).fetchone()[0]
-                this_device = db.execute("SELECT id FROM devices WHERE user_id = ?", (user["id"],)).fetchone()
-                if used >= seats and owner_sub["user_id"] != user["id"]:
-                    return self.send_json(403, {"error": f"This plan already has {seats} devices in use."})
-                if this_device:
-                    db.execute("UPDATE devices SET user_id = ?, last_seen = ? WHERE id = ?", (owner_sub["user_id"], now_iso(), this_device["id"]))
-                owner = db.execute("SELECT id, email, role FROM users WHERE id = ?", (owner_sub["user_id"],)).fetchone()
-            return self.start_session(user_view(owner), remember=True)
+            return self.send_json(410, {"error": "Device-code sign-in is not available yet. Use your email and password."})
         if path == "/api/demo/subscribe":
             return self.send_json(410, {"error": "Demo subscriptions are disabled. Use NardoPay checkout."})
         return self.send_json(404, {"error": "API route not found."})
@@ -4936,7 +6112,10 @@ class OvaraHandler(BaseHTTPRequestHandler):
         parsed_target = urlparse(target)
         if not parsed_target.hostname or parsed_target.hostname.startswith(".LS"):
             raise ValueError("Provider media URL is a placeholder or invalid host.")
-        command = ["curl", "-k", "-L", "-sS", "--max-time", "30", "-o", "-", "-w", "\nOVARA_STATUS:%{http_code}\nOVARA_CT:%{content_type}"]
+        command = [
+            "curl", "-k", "-L", "-sS", "--max-time", "30", "-o", "-",
+            "-w", "\nOVARA_STATUS:%{http_code}\nOVARA_CT:%{content_type}\nOVARA_URL:%{url_effective}",
+        ]
         for key, value in headers.items():
             command.extend(["-H", f"{key}: {value}"])
         command.append(target)
@@ -4950,15 +6129,32 @@ class OvaraHandler(BaseHTTPRequestHandler):
         content_type = "application/octet-stream"
         if len(metadata_lines) > 1 and metadata_lines[1].strip().startswith("OVARA_CT:"):
             content_type = metadata_lines[1].strip()[9:] or content_type
+        # Redirectors such as jmp2.uk 414 on long relative paths, so resolve against the final host.
+        effective_url = target
+        if len(metadata_lines) > 2 and metadata_lines[2].strip().startswith("OVARA_URL:"):
+            effective_url = metadata_lines[2].strip()[10:].strip() or target
         if status >= 400:
             raise ValueError("Provider media returned HTTP " + str(status) + ".")
-        return {"Content-Type": content_type}, body
+        return {"Content-Type": content_type, "X-Effective-Url": effective_url}, body
 
     def serve_media_proxy(self, token, source, target):
         try:
             headers, body = self.fetch_media(source, target)
         except ValueError as error:
             return self.send_json(502, {"error": str(error)})
+        content_type = (headers.get("Content-Type") or "").lower()
+        base_url = headers.get("X-Effective-Url") or target
+        head = body.lstrip()[:16]
+        if not head.startswith(b"#EXTM3U") and not head.startswith(b"#EXT-X") and "mpegurl" not in content_type:
+            # Extensionless radio endpoints answer with raw audio, not a manifest.
+            self.send_response(200)
+            self.send_header("Content-Type", headers.get("Content-Type") or "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.write_response(body)
+            return
         text = body.decode("utf-8", errors="replace")
         lines = []
         for line in text.splitlines():
@@ -4969,7 +6165,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 if 'URI="' in stripped:
                     prefix, uri_rest = stripped.split('URI="', 1)
                     uri, suffix = uri_rest.split('"', 1)
-                    resolved = urljoin(target, uri)
+                    resolved = urljoin(base_url, uri)
                     is_playlist = resolved.lower().split("?", 1)[0].endswith(".m3u8")
                     mode = "playlist-target" if is_playlist else "segment"
                     if mode == "playlist-target":
@@ -4981,7 +6177,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 else:
                     lines.append(line)
             else:
-                resolved = urljoin(target, stripped)
+                resolved = urljoin(base_url, stripped)
                 if resolved.lower().split("?", 1)[0].endswith((".m3u8", ".m3u")):
                     encoded = base64.urlsafe_b64encode(resolved.encode("utf-8")).decode("ascii").rstrip("=")
                     media_url = "/api/media/" + token + "/nested?url=" + quote(encoded, safe="")
@@ -4997,6 +6193,30 @@ class OvaraHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.write_response(output)
 
+    def serve_media_stream(self, token, source):
+        """Relay a live byte stream so plain-http stations work on an https page."""
+        command = ["curl", "-k", "-L", "-sS", "--max-time", "3600", "-N", "-o", "-"]
+        for key, value in (source.get("headers") or {}).items():
+            command.extend(["-H", f"{key}: {value}"])
+        command.append(source["url"])
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            while True:
+                chunk = process.stdout.read(16384)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            process.kill()
+            process.wait()
+
     def serve_media_segment(self, token, source, target):
         try:
             headers, body = self.fetch_media(source, target)
@@ -5011,7 +6231,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.write_response(body)
 
-    def serve_media_transcode(self, token, source, video_only=False, track=None):
+    def serve_media_transcode(self, token, source, video_only=False, track=None, height=0):
         audio_only = track == "audio"
         command = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin"]
         if source.get("type") == "dash":
@@ -5030,7 +6250,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             command.extend([
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
                 "-rw_timeout", "15000000", "-live_start_index", "-1", "-fflags", "+nobuffer+genpts",
-                "-analyzeduration", "5000000", "-probesize", "5000000",
+                "-analyzeduration", "1000000", "-probesize", "1000000",
             ])
             if upstream.startswith("https://"):
                 command.extend(["-tls_verify", "0"])
@@ -5064,11 +6284,18 @@ class OvaraHandler(BaseHTTPRequestHandler):
             command.extend(["-map", "0:v:0?"])
             if not video_only and track is None:
                 command.extend(["-map", "0:a:0"])
+            target_height = height if height in (360, 480, 720, 1080) else 0
+            scale = (
+                f"scale=w=-2:h='min({target_height},ih)':force_original_aspect_ratio=decrease"
+                if target_height
+                else "scale=w='min(960,iw)':h=-2:force_original_aspect_ratio=decrease"
+            )
+            bitrate = {360: "600k", 480: "1000k", 720: "2200k", 1080: "4000k"}.get(target_height, "1400k")
             command.extend([
-                "-vf", "setpts=N/(25*TB),fps=25,scale=w='min(960,iw)':h=-2:force_original_aspect_ratio=decrease",
+                "-vf", f"setpts=N/(25*TB),fps=25,{scale}",
                 "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
                 "-lag-in-frames", "0", "-auto-alt-ref", "0",
-                "-b:v", "1400k", "-g", "30",
+                "-b:v", bitrate, "-g", "30",
             ])
             if not video_only and track is None:
                 command.extend([
@@ -5125,22 +6352,36 @@ class OvaraHandler(BaseHTTPRequestHandler):
         SESSIONS[token] = (user["id"], expires_at)
         if remember:
             token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            with connect_db() as db:
-                db.execute(
-                    "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-                    (token_hash, user["id"], expires_at),
-                )
+
+            def persist():
+                with closing(connect_db(timeout=4)) as db, db:
+                    db.execute(
+                        "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                        (token_hash, user["id"], expires_at),
+                    )
+
+            best_effort_write(persist)
         return self.send_json(200, {"user": user}, {
             "Set-Cookie": f"ovara_session={token}; {self.session_cookie_suffix(max_age)}"
         })
 
     def serve_static(self, path):
-        relative = "index.html" if path == "/" else path.lstrip("/")
-        target = (ROOT / relative).resolve()
-        if not target.is_relative_to(ROOT) or not target.is_file():
+        if path in ("/", "/home", "/admin"):
             target = ROOT / "index.html"
+        elif path in ("/index.html", "/app.js", "/config.js", "/styles.css"):
+            target = ROOT / path.lstrip("/")
+        elif path.startswith("/assets/"):
+            assets_root = (ROOT / "assets").resolve()
+            target = (ROOT / path.lstrip("/")).resolve()
+            if not target.is_relative_to(assets_root) or target.suffix.lower() not in (
+                ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico",
+                ".css", ".js", ".woff2",
+            ):
+                return self.send_json(404, {"error": "File not found."})
+        else:
+            return self.send_json(404, {"error": "File not found."})
         if not target.is_file():
-            return self.send_json(404, {"error": "Prototype files are missing."})
+            return self.send_json(404, {"error": "File not found."})
         body = target.read_bytes()
         content_type = "text/html; charset=utf-8" if target.suffix == ".html" else None
         if not content_type:
@@ -5159,10 +6400,19 @@ class OvaraHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     initialize_db()
+    scheduled_sources = playlist_refresh.configured_sources(os.environ.get("OVARA_SCHEDULED_PLAYLIST_URLS", ""))
+    if scheduled_sources:
+        threading.Thread(
+            target=playlist_refresh.run_forever,
+            args=(DATA_DIR, scheduled_sources, connect_db, parse_iptv_org_playlist, merge_playlist_catalog),
+            name="scheduled-playlist-refresh",
+            daemon=True,
+        ).start()
     start_deploy_catalog_sync_background()
     start_moviebox_sync_background()
     start_radio_browser_sync_background()
     start_vod_bulk_sync_background()
+    start_vod_catalog_sync_background()
     threading.Thread(target=_warm_omdb_shelves, name="omdb-warm", daemon=True).start()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
     port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))

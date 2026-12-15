@@ -1,26 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 170" fill="none">
   <defs>
-    <linearGradient id="ring" x1="44" y1="14" x2="95" y2="145" gradientUnits="userSpaceOnUse">
+    <linearGradient id="ring" x1="30" y1="13" x2="105" y2="135" gradientUnits="userSpaceOnUse">
       <stop stop-color="#fff"/>
       <stop offset=".38" stop-color="#b9d8ff"/>
       <stop offset=".7" stop-color="#1679ff"/>
       <stop offset="1" stop-color="#00f0e2"/>
     </linearGradient>
-    <linearGradient id="plus" x1="88" y1="40" x2="130" y2="122" gradientUnits="userSpaceOnUse">
+    <linearGradient id="plus" x1="108" y1="102" x2="154" y2="154" gradientUnits="userSpaceOnUse">
       <stop stop-color="#14fff1"/>
       <stop offset=".56" stop-color="#00c9ff"/>
       <stop offset="1" stop-color="#1683ff"/>
     </linearGradient>
+    <linearGradient id="underline" x1="25" y1="0" x2="111" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#14fff1" stop-opacity="0"/>
+      <stop offset=".35" stop-color="#14fff1" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#14fff1"/>
+    </linearGradient>
     <filter id="glow" x="-35%" y="-35%" width="170%" height="170%">
-      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feGaussianBlur stdDeviation="5" result="blur"/>
       <feComposite in="SourceGraphic" in2="blur" operator="over"/>
     </filter>
-    <filter id="soft-glow" x="-45%" y="-45%" width="190%" height="190%">
-      <feGaussianBlur stdDeviation="12"/>
-    </filter>
   </defs>
-  <circle cx="72" cy="80" r="57" stroke="#087bff" stroke-width="20" opacity=".3" filter="url(#soft-glow)"/>
-  <circle cx="72" cy="80" r="51" stroke="url(#ring)" stroke-width="14" filter="url(#glow)"/>
-  <path d="M92 44h24l-7 28h33l-5 22h-34l-7 29H72l7-29H45l6-22h34l7-28Z"
-        fill="url(#plus)" stroke="#d7fffc" stroke-width="2.5" stroke-linejoin="round" filter="url(#glow)"/>
+  <circle cx="73" cy="68" r="50" stroke="url(#ring)" stroke-width="14" filter="url(#glow)"/>
+  <path d="M25 121h89v14H25z" fill="url(#underline)" filter="url(#glow)"/>
+  <path d="M124 103h14v18h19v14h-19v19h-14v-19h-19v-14h19z"
+        fill="url(#plus)" stroke="#d7fffc" stroke-width="1.5" stroke-linejoin="round" filter="url(#glow)"/>
 </svg>

@@ -9,9 +9,12 @@ WORKDIR /app
 COPY app.py \
     providors.py recommendations.py radio_browser.py \
     catalog_sources.py catalog_metadata.py country_data.py m3u_radio.py \
-    vod_bulk.py omdb_browse.py pricing.py i18n.py famous_search.py \
+    vod_bulk.py vod_catalog.py omdb_browse.py pricing.py playback_sessions.py playlist_refresh.py i18n.py famous_search.py \
     app.js index.html styles.css config.js ./
 COPY catalog ./catalog
+COPY assets ./assets
+COPY scripts/enrich_tvmaze_catalog.py ./enrich_tvmaze_catalog.py
+COPY scripts/enrich_wikidata_movies.py ./enrich_wikidata_movies.py
 
 ENV OVARA_HOST=0.0.0.0
 ENV OVARA_DATA_DIR=/data

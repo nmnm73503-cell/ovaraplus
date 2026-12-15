@@ -68,11 +68,11 @@ class RecentCatalogTests(unittest.TestCase):
 
         self.assertEqual(
             [row["id"] for row in rows],
-            ["a-new-add", "m-middle", "z-old-add"],
+            ["before-cutoff", "a-new-add", "m-middle", "z-old-add"],
         )
-        self.assertEqual(rows[0]["release_year"], 1985)
+        self.assertEqual(rows[1]["release_year"], 1985)
 
-    def test_genre_catalog_includes_1985_but_excludes_pre_1985_titles(self):
+    def test_genre_catalog_includes_older_titles(self):
         _total, rows = app.fetch_catalog_page(
             self.db,
             content_type="movie",
@@ -80,9 +80,9 @@ class RecentCatalogTests(unittest.TestCase):
             category="Mystery",
         )
 
-        self.assertEqual([row["id"] for row in rows], ["a-new-add"])
+        self.assertEqual([row["id"] for row in rows], ["a-new-add", "before-cutoff"])
 
-    def test_pre_1985_titles_are_excluded_from_search(self):
+    def test_older_titles_are_available_in_search(self):
         _total, rows = app.fetch_catalog_page(
             self.db,
             content_type="movie",
@@ -90,9 +90,9 @@ class RecentCatalogTests(unittest.TestCase):
             limit=10,
         )
 
-        self.assertEqual([row["id"] for row in rows], [])
+        self.assertEqual([row["id"] for row in rows], ["before-cutoff"])
 
-    def test_pre_1985_titles_are_excluded_from_series_too(self):
+    def test_older_series_are_available(self):
         self.db.execute(
             """INSERT INTO content
                (id, title, category, description, servers_json, content_type, enabled,
@@ -118,9 +118,9 @@ class RecentCatalogTests(unittest.TestCase):
             sort="recent",
         )
 
-        self.assertEqual([row["id"] for row in rows], ["new-series"])
+        self.assertEqual([row["id"] for row in rows], ["new-series", "old-series"])
 
-    def test_latest_and_genre_catalogs_skip_music_uploads(self):
+    def test_uploaded_titles_are_not_filtered_by_title_heuristics(self):
         music_titles = [
             ("music-compilation", "Audio Espoir 2000 - Best Of Non-Stop Compilation"),
             ("dj-collab", "DJ Skapter FT Shimza"),
@@ -150,8 +150,27 @@ class RecentCatalogTests(unittest.TestCase):
             )
 
             visible_titles = {row["title"] for row in rows}
-            self.assertNotIn(music_titles[0][1], visible_titles)
-            self.assertNotIn(music_titles[1][1], visible_titles)
+            self.assertIn(music_titles[0][1], visible_titles)
+            self.assertIn(music_titles[1][1], visible_titles)
+
+    def test_playable_title_needs_no_metadata_but_metadata_only_is_hidden(self):
+        for content_id, content_type, servers in (
+            ("local-movie", "movie", [{"url": "https://media.example/local.mp4"}]),
+            ("local-series", "series", [{"url": "https://media.example/episode.mp4"}]),
+            ("no-stream", "movie", [{"provider": "tmdb", "ref": "123"}]),
+        ):
+            self.db.execute(
+                """INSERT INTO content
+                   (id, title, category, description, servers_json, content_type, enabled,
+                    release_year, tmdb_id, rating_votes)
+                   VALUES (?, ?, 'Drama', '', ?, ?, 1, 0, NULL, 0)""",
+                (content_id, "A " + content_id, json.dumps(servers), content_type),
+            )
+        for kind, expected in (("movie", "local-movie"), ("series", "local-series")):
+            _total, rows = app.fetch_catalog_page(self.db, content_type=kind, limit=30)
+            ids = {row["id"] for row in rows}
+            self.assertIn(expected, ids)
+            self.assertNotIn("no-stream", ids)
 
     def test_music_album_patterns_are_rejected_during_import_classification(self):
         self.assertTrue(providors.is_vod_junk_item({

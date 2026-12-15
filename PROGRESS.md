@@ -1,6 +1,6 @@
 # Ovara+ Prototype Progress
 
-Updated: 2026-12-12
+Updated: 2026-12-13
 
 ## Goal
 
@@ -18,13 +18,17 @@ Create a low-cost, local-first Ovara+ prototype with separate Live TV, Movies, a
 
 ## Current State
 
-- Prototype implementation is complete. The current app defaults to `http://127.0.0.1:8768`; port `8765` may be a stale server without the live playback route.
-- Latest verified local catalog has 11,297 live-TV entries, including 92 preserved pre-existing records and 11,205 IPTV-org entries; there are no movies or series. The catalog grid renders 30 at a time and appends on scroll.
+- The app defaults to `http://127.0.0.1:8768`; port `8765` may be a stale server without the live playback route.
+- Local SQLite snapshot on 2026-12-13 contains 77,219 live, 19,941 movie, and 23,398 series rows. Movie/series catalogs are server-paginated in 30-item pages; the full database catalog remains available beyond the first page.
 - Smoke-tested registration/login, guest-vs-member catalog access, demo plan/invoice creation, admin subscriber listing, approved-host link edits, rejection of unapproved hosts, and audit history.
 - Rechecked the guest catalog response to ensure it exposes neither parsed nor serialized stream URLs.
 - Verified Python compilation, browser JavaScript bundling with Bun, HTML parsing, and local delivery of page/CSS/JS assets.
 - Temporary API test account and link edits were removed from the local database.
-- Added low-latency Movies/Series catalog support with category browsing, lazy/asynchronous thumbnails, server-side poster caching, and JSON manifest import from Studio.
+- Added Movies/Series catalog support with curated genre filters, lazy/asynchronous thumbnails, server-side poster caching, and JSON manifest import from Studio.
+- 2026-12-13: Applied the requested streaming-app UI and catalog updates while preserving the existing uncommitted Cursor implementation. The later same-day follow-up supersedes the initial now-playing/trending-week shelf approach with year- and genre-filtered TMDB Discover results. The library remains paginated; famous-title searches retain the 30-result cap. TMDB ranking needs `OVARA_TMDB_API_KEY`; OMDb supplies optional IMDb ratings/plots when metadata is found. Neither metadata service supplies playback rights or a universal list of all existing titles.
+- 2026-12-13: Added four-device limits to all subscription plans and migration of existing subscription seat counts; exposed device pairing, active-device/IP display, expiry countdown/renewal prompt, localized package prices, and a country price list in the account screen. Device identity is stored as a SHA-256 fingerprint hash; the server records the observed IP. Accounts are created automatically per device; registration remains disabled.
+- 2026-12-13: Standardized movie/series filters to curated genre names, changed the mobile bottom nav to a fixed non-horizontal-scroll bar with inline SVG icons, rounded poster/detail cards, and fixed recommendation-card selection to open matching local catalog entries. VOD/radio player startup is unmuted; radio loading copy identifies the station.
+- 2026-12-13: Validation passed for Python compilation, Bun browser bundling, HTML parsing, diff whitespace, four-device pricing (including $2.99 USD and 4 999 TZS), 30-result search cap, multi-page catalog paging, and mocked TMDB shelf pagination. An isolated SQLite migration/device test confirmed legacy plans migrate to four seats and only the fingerprint hash plus IP are stored. No live database rows were changed. Real third-party stream uptime, unrestricted licensed catalogs, production payments, and universal device autoplay remain unverified; browser autoplay policy can still prevent audible playback until a user gesture.
 
 ## Prototype Limitations
 
@@ -32,7 +36,9 @@ Create a low-cost, local-first Ovara+ prototype with separate Live TV, Movies, a
 - Google/Apple OAuth buttons are placeholders until credentials and redirect URLs are set up.
 - Invoice email is preview-only; a verified sender and email service are still needed.
 - Non-remembered sessions are in-memory; remembered sessions use persistent hashed tokens. This prototype is not production-ready and must not be exposed publicly.
-- The current database contains 11,297 live-TV records from existing entries and the IPTV-org public playlist; verify distribution rights before publishing. A public playlist does not establish licensing, uniqueness, or uptime. Movies and series need separately authorized catalog sources or admin-entered entries.
+- The local database snapshot has 77,219 live, 19,941 movie, and 23,398 series records. Verify distribution rights before publishing; catalog size and public metadata do not establish licensing, stream availability, uniqueness, or uptime.
+- IMDb does not offer a public unrestricted trending API. TMDB supplies the dynamic trending shelf when a TMDB API key is configured; OMDb is used for IMDb rating/plot metadata when available.
+- The local-currency amounts are illustrative conversions using the static FX table in `pricing.py`, not live exchange rates or processed charges. Real payments and renewals are not configured.
 - APK packaging is not included; the current web prototype is suitable only for internal UI/device-wrapper testing, not public release.
 - The integrated browser can exercise the UI, but no browser binary is installed for independent local headless tests.
 - Browser H.264/MSE support is unavailable in the integrated Linux browser. The app uses FFmpeg to convert live HLS/DASH streams to VP8 WebM, which requires host `curl` and `ffmpeg`.
@@ -41,6 +47,45 @@ Create a low-cost, local-first Ovara+ prototype with separate Live TV, Movies, a
 ## Update Convention
 
 Append a dated entry to this file on every user prompt, summarizing progress and what changed or is planned next, so a different model can resume safely.
+
+## 2026-12-13 Follow-up
+
+Worked incrementally on the streaming-app request and preserved pre-existing user/Cursor edits. Four devices per paid/demo plan are now the backend default and existing plan rows migrate to four seats. Device pairing is available from the account page; device accounts are created automatically from a browser-generated identifier, while only its hash and the request IP are stored. Subscription countdown/expired messaging and a local-currency country price table are wired into the UI.
+
+Movies and series retain the complete paginated local catalog. Browse shelves request TMDB now-playing/on-the-air and trending/week pages; this initial approach was replaced on 2026-12-14 with current-year New and previous-year Trending TMDB Discover pages, filtered by selected genre. When TMDB is unavailable, shelves page through local catalog order and disclose that popularity ranking is unavailable. OMDb supplies optional IMDb ratings/plots on details. Search uses the existing famous-title ranking and caps results at 30. The fixed mobile nav, modern SVG icons, rounded posters/details, curated genre controls, episode-guide error messaging, and radio-specific loading text are updated.
+
+Limits to resolve before public launch: set a TMDB key for live trend rankings; supply licensed and working content sources; validate series episode playback and real radio/live streams; configure payment processing; verify local pricing/FX; and test autoplay behavior across target browsers. Do not claim every title worldwide is available or every third-party stream is fixed.
+
+## 2026-12-13 Catalog ranking follow-up
+
+- Updated New and Trending shelves to call TMDB Discover with the selected movie/series genre and calendar year: New uses current-year releases sorted by TMDB rating (minimum 100 votes and score 6); Trending uses previous-year releases sorted by TMDB popularity (minimum 500 votes and score 6). Trending is a popularity proxy, not verified viewership. Shelf cards distinguish IMDb and TMDB scores.
+- Removed the misleading Movies/Series **All** filter in favor of the empty/default **Latest** selection. The complete locally imported catalog remains accessible through 30-title pagination; local ordering prioritizes release year, then IMDb/TMDB rating and popularity. Search still shows up to 30 famous matches.
+- When TMDB credentials are absent or TMDB fails, the UI identifies the shelf data as local catalog ordering; it does not claim global popularity. Added the `OVARA_TMDB_API_KEY` setup note to `.env.example`. The local environment has no configured TMDB/OMDb key, so live API results were not requested.
+- Documented that official IMDb GraphQL access requires AWS Data Exchange and is not an unrestricted public trending API; OMDb is for matching-title metadata, while TMDB powers the genre/year discovery shelves. No third-party metadata source guarantees licensing or playback.
+- Fixed fresh-database startup ordering so content indexes are created after their columns have been migrated. This was discovered by an isolated SQLite test and validated with a fresh temporary database; the user's live SQLite database was not used for migration tests.
+- 2026-12-13 visual quality follow-up: Found that the screenshot's old-film tiles came from over 13k Archive.org rows and that MovieBox can import clips or other unverified uploads under Movies. Default browse now requires a year from 2000 onward, rating 6+, and at least 100 votes, and excludes Archive.org/known junk; the same quality rule applies to recommendation fallbacks. Older titles are available only via a famous-title matched search, and unmatched DB rows no longer fill failed searches. Archive.org bulk import is opt-in. The old local DB schema is migrated to pick up available years from stored source metadata. Added an empty-state explanation for configuring TMDB. No live DB rows were changed in tests.
+- Read-only check of the running local API confirmed it still returns 19,941 unfiltered movies, including a music compilation and a TV marathon entry. Its database schema lacks the year/rating columns; the process predates these fixes.
+- Validation: Isolated migration and catalog filtering tests cover current popular items, unknown years, old/Archive titles, vote/rating thresholds, explicit classic searches, and junk rejection; bulk-import test confirms Archive.org is disabled unless opted in. Python compilation, JS bundle, HTML parse, and `git diff --check` pass. Local `.env` has no TMDB key; the running server needs an approved restart to load backend code and migrate the existing local database. No live DB rows or process state were changed.
+- Country-price fix: added `/api/pricing/countries` as an alias for `/api/pricing/all`; the browser prefers that route and retries `/all` for older deployments, accepting either `plans` or `countries` in the response. Direct handler tests return 250 country rows from both routes. The currently running local backend returned 404 for both routes, so it must be restarted or updated before the browser can use this fix; this environment cannot see its listener process.
+- 2026-12-13 restart follow-up: user approved updating/restarting the local app. Confirmed port 8768 still serves the old handler; its listener is in another PID namespace and cannot be identified or signaled from this workspace. Docker/systemctl/supervisor service managers are unavailable here. No process was killed and no database was modified. Restart from the terminal that launched `python3 app.py` (Ctrl+C, then `python3 app.py`) to load the code updates.
+- NP.env support: the server now loads `NP.env` before `.env` (existing shell environment values still win), and Git ignores `NP.env` so payment credentials are not committed. Tested loader precedence with temporary fixture files without reading the user's actual NP.env contents.
+- Brand/animation update: replaced the CSS-built segmented ring/plus with a custom SVG based on the user-provided blue/cyan glowing O+ logo. Updated the intro splash, sidebar/mobile wordmarks, sign-in modal, and favicon to use the same mark. Rebuilt the intro animation around the logo with a subtle blue aura, wordmark/tagline reveal, and shorter timing; reduced-motion mode also removes animation delays. Python/JS unaffected; HTML/SVG parse and bundle checks pass.
+- Validation passed: Python compilation, Bun JavaScript bundle, HTML parse, diff whitespace check, mocked TMDB genre/year/pagination/vote-threshold checks, and isolated SQLite migration/import/metadata/order checks. Real TMDB/OMDb credentials and external live ranking were not available for integration testing.
+
+## Catalog metadata and junk cleanup follow-up
+
+- Found and fixed a root cause of unplayable VOD entries: the bulk importer was inserting TMDB Discover and TVMaze metadata listings as if they were playable titles. Bulk import now skips those metadata-only feeds; `upsert_provider_records` rejects empty or TMDB/TVMaze-only stream lists. Archive.org remains an explicit opt-in source.
+- Added conservative TMDB title/year matching, multi-genre tags, and persisted TMDB ID, rating, vote count, popularity, match score, source, and check status. Studio can process up to 500 playable movies/series per run using **Classify Movies & Series**; unmatched titles are not guessed or promoted. The tool requires the server-side `OVARA_TMDB_API_KEY`.
+- Public VOD browse, title details, and playback now require an actual non-TMDB/TVMaze source plus a verified TMDB ID. Default browse additionally requires release year >=2000, rating >=6, and >=500 votes; category filters use verified TMDB genre tags. Existing catalog rows/data are retained; they are hidden until verified, not deleted or disabled.
+- Validation: four matcher/import unit tests, Python compilation, Bun bundle, `git diff --check`, and isolated temporary-SQLite migration/filter/enrichment tests passed with a mocked TMDB response. No TMDB network request or live database write was made. This workspace has no configured TMDB key, so live metadata matching was not run; restart the app to apply schema/API updates, then set the key and run classification in Studio. The existing listener is outside the accessible process namespace.
+
+## 2026-12-14 APK/source follow-up
+
+- Confirmed the supplied APK's extracted receiver is a cast-control UI, not a Movies/Series catalog client. Its internal service hosts do not match the existing Moviebox-API wrapper contract, so they are not called directly; an authorized adapter must implement the wrapper routes first.
+- Added `OVARA_MOVIEBOX_APIS` for comma-separated compatible wrapper URLs while preserving the original and 123Movies environment variables. Studio now reports configured wrapper count without exposing internal API URLs.
+- Provider imports now merge duplicate titles across different wrapper IDs using normalized title/content type/release year and retain distinct source/host/ref entries as servers. Known different release years remain separate; ambiguous unknown-year matching is conservative. Playback retains the wrapper base per server.
+- Wired the shared non-film filter into VOD provider ingestion, manifest import, and the admin catalog repair path. Explicitly tagged playlists, music videos, clips, trailers, and similar non-film uploads are skipped/hidden; music as a legitimate genre remains allowed.
+- Updated MovieBox source docs and `.env.example`. Validation passed for Python compilation, browser bundling, HTML parsing, multi-wrapper collection, source-specific playback, duplicate server persistence, release-year boundaries, junk filtering, and whitespace; tests used isolated fixtures and did not modify the real SQLite catalog.
 
 ## Prompt Log
 

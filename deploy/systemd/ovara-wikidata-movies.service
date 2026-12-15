@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Ovara Wikidata movie metadata
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker exec ovara-ovaraplus-1 python /app/enrich_wikidata_movies.py --database /data/ovara.sqlite3 --apply
+TimeoutStartSec=3600

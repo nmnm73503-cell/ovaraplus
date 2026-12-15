@@ -54,6 +54,21 @@ class CatalogMetadataTests(unittest.TestCase):
         tags = catalog_metadata.genre_tags({"genre_ids": [10759, 10765, 10763]}, "series")
         self.assertEqual(tags, ["Action", "Adventure", "Fantasy", "Science-Fiction", "News"])
 
+    def test_verified_tags_are_provenanced_and_deduplicated(self):
+        row = {
+            "content_type": "series", "metadata_source": "tmdb", "metadata_status": "verified",
+            "tmdb_id": "42", "genres_json": '["Action", "Adventure", "Action", "Sensitive", 1]',
+        }
+        self.assertEqual(catalog_metadata.verified_genre_tags(row), [
+            {"category": "genre", "value": "Action", "source": "tmdb"},
+            {"category": "genre", "value": "Adventure", "source": "tmdb"},
+        ])
+        for field, value in (("metadata_source", ""), ("metadata_status", "unmatched"), ("tmdb_id", "")):
+            self.assertEqual(catalog_metadata.verified_genre_tags({**row, field: value}), [])
+        for bad in ("not json", "{}", "null"):
+            self.assertEqual(catalog_metadata.verified_genre_tags({**row, "genres_json": bad}), [])
+        self.assertEqual(catalog_metadata.verified_genre_tags({**row, "content_type": "live"}), [])
+
     def test_metadata_sources_are_not_imported_as_playable_titles(self):
         batches = []
         with mock.patch.dict(os.environ, {"OVARA_INCLUDE_ARCHIVE_MOVIES": "0"}):

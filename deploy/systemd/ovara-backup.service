@@ -1,0 +1,10 @@
+[Unit]
+Description=Encrypted Ovara database backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /opt/ovara/scripts/backup.sh --verify
+TimeoutStartSec=3600
+Nice=10
+IOSchedulingClass=idle

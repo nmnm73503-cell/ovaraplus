@@ -5,21 +5,18 @@ const path = require("path");
 const root = path.join(__dirname, "..");
 const out = path.join(root, "public");
 const apiBase = String(process.env.OVARA_API_BASE || "").trim().replace(/\/$/, "");
-const apkDownloads = {
-  androidTv: String(process.env.OVARA_APK_ANDROID_TV_URL || "").trim(),
-  tablet: String(process.env.OVARA_APK_TABLET_URL || "").trim(),
-  phone: String(process.env.OVARA_APK_PHONE_URL || "").trim(),
-};
+const apkDownloadUrl = String(process.env.OVARA_APK_URL || "").trim();
 
 fs.mkdirSync(out, { recursive: true });
 
 for (const name of ["index.html", "app.js", "styles.css"]) {
   fs.copyFileSync(path.join(root, name), path.join(out, name));
 }
+fs.cpSync(path.join(root, "assets"), path.join(out, "assets"), { recursive: true });
 
 fs.writeFileSync(
   path.join(out, "config.js"),
-  `window.OVARA_CONFIG = ${JSON.stringify({ apiBase, apkDownloads }, null, 2)};\n`
+  `window.OVARA_CONFIG = ${JSON.stringify({ apiBase, apkDownloadUrl }, null, 2)};\n`
 );
 
 console.log(

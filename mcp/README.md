@@ -19,3 +19,5 @@ Docs: [Venice MCP](https://docs.venice.ai/guides/integrations/venice-mcp) · [Cu
 ## StreamX (`streamx`)
 
 Movie/TV metadata API tools. Default host: `https://api.streamx.qzz.io`. Override `STREAMX_API_BASE` in `.cursor/mcp.json` if you self-host StreamX.
+
+For the streaming app’s current catalog, subscription, and player status, see [`../PROGRESS.md`](../PROGRESS.md).

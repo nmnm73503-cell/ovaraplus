@@ -10,6 +10,7 @@ const state = {
   visibleItems: [],
   visibleCount: 0,
   catalogTotal: 0,
+  catalogPageSlots: 0,
   catalogLoading: false,
   catalogRenderGeneration: 0,
   catalogPage: 0,
@@ -20,6 +21,8 @@ const state = {
   localCountry: "",
   expiryNotified: false,
 };
+
+const RAIL_LABELS = { btcpay: "Bitcoin", nardopay: "Card" };
 
 const SEARCH_PLACEHOLDERS = {
   live: "Search live TV channels…",
@@ -48,7 +51,7 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
 const API_BASE = String(window.OVARA_CONFIG?.apiBase || "").replace(/\/$/, "");
-const APK_DOWNLOADS = window.OVARA_CONFIG?.apkDownloads || {};
+const APK_DOWNLOAD_URL = String(window.OVARA_CONFIG?.apkDownloadUrl || "").trim();
 let appStarted = false;
 
 function agentDebugLog() {}
@@ -65,7 +68,7 @@ function apiUrl(path) {
 }
 
 function normalizePlaybackServers(servers) {
-  const keys = ["url", "proxyUrl", "dashUrl", "directUrl", "transcodeUrl", "playlistUrl"];
+  const keys = ["url", "proxyUrl", "dashUrl", "directUrl", "streamUrl", "transcodeUrl", "playlistUrl"];
   return (servers || []).map((server, index) => {
     const copy = { ...server, name: `Server ${index + 1}` };
     keys.forEach((key) => {
@@ -176,7 +179,7 @@ function isDirectMediaUrl(url) {
 function serverNeedsResolution(server) {
   if (!server || typeof server !== "object") return false;
   if (server.provider && server.ref) return true;
-  if (server.proxyUrl || server.directUrl || server.dashUrl) return false;
+  if (server.proxyUrl || server.directUrl || server.dashUrl || server.streamUrl) return false;
   if (server.source_url) return true;
   if (isDirectMediaUrl(server.url) || isDirectMediaUrl(server.stream_url)) return true;
   // Placeholder/empty server rows still need /api/.../play resolution.
@@ -185,7 +188,7 @@ function serverNeedsResolution(server) {
 
 function itemHasPlayableServers(item) {
   return (item?.servers || []).some(
-    (server) => server?.directUrl || server?.proxyUrl || server?.dashUrl || server?.transcodeUrl || server?.url,
+    (server) => server?.directUrl || server?.streamUrl || server?.proxyUrl || server?.dashUrl || server?.transcodeUrl || server?.url,
   );
 }
 
@@ -207,13 +210,46 @@ function bindEpisodeControls(seasonSelect, episodeSelect, loadButton, episodes, 
   };
 }
 
+function bindTitleEpisodePicker(episodes, item) {
+  const seasonSelect = $("#title-season-select");
+  const buttonHost = $("#title-episode-buttons");
+  if (!seasonSelect || !buttonHost) return;
+  const seasons = [...new Set(episodes.map((ep) => ep.season))].sort((a, b) => a - b);
+  seasonSelect.innerHTML = seasons.map((season) => `<option value="${season}">Season ${season}</option>`).join("");
+  const paintEpisodes = () => {
+    const season = Number(seasonSelect.value) || seasons[0] || 1;
+    const eps = episodes.filter((ep) => ep.season === season);
+    buttonHost.innerHTML = eps.length
+      ? eps.map((ep) => `<button type="button" class="episode-button" data-episode="${ep.episode}" title="${escapeHTML(ep.title)}" aria-label="Episode ${ep.episode}: ${escapeHTML(ep.title)}">${ep.episode}</button>`).join("")
+      : '<p class="episode-buttons-note">No episodes listed for this season.</p>';
+  };
+  paintEpisodes();
+  seasonSelect.onchange = paintEpisodes;
+  buttonHost.onclick = (event) => {
+    const button = event.target.closest("[data-episode]");
+    if (!button) return;
+    const season = Number(seasonSelect.value) || 1;
+    const episode = Number(button.dataset.episode) || 1;
+    buttonHost.querySelectorAll(".episode-button").forEach((el) => el.classList.toggle("is-active", el === button));
+    void startTitlePlayback(item, season, episode);
+  };
+}
+
+function markActiveEpisode(season, episode) {
+  const seasonSelect = $("#title-season-select");
+  if (seasonSelect && String(seasonSelect.value) !== String(season)) seasonSelect.value = String(season);
+  $("#title-episode-buttons")?.querySelectorAll(".episode-button").forEach((el) => {
+    el.classList.toggle("is-active", Number(el.dataset.episode) === Number(episode));
+  });
+}
+
 async function loadSeriesEpisodePicker(item) {
   const row = $("#player-episode-row");
   const titleRow = $("#title-episode-row");
   const seasonSelect = $("#player-season-select");
   const episodeSelect = $("#player-episode-select");
   const loadButton = $("#player-episode-load");
-  if (!row || !seasonSelect || !episodeSelect) return { season: 1, episode: 1 };
+  if (!row || !seasonSelect || !episodeSelect) return null;
   if (item.content_type !== "series") {
     row.classList.add("hidden");
     titleRow?.classList.add("hidden");
@@ -221,7 +257,7 @@ async function loadSeriesEpisodePicker(item) {
   }
   row.classList.remove("hidden");
   titleRow?.classList.remove("hidden");
-  let episodes = [{ season: 1, episode: 1, title: item.title }];
+  let episodes = [];
   try {
     const data = await request(`/api/content/${encodeURIComponent(item.id)}/episodes`);
     if (data.episodes?.length) episodes = data.episodes;
@@ -230,8 +266,13 @@ async function loadSeriesEpisodePicker(item) {
     showToast(`Could not load the episode guide: ${error.message}`);
   }
   bindEpisodeControls(seasonSelect, episodeSelect, loadButton, episodes, item);
-  bindEpisodeControls($("#title-season-select"), $("#title-episode-select"), $("#title-episode-play"), episodes, item);
-  return { season: episodes[0].season || 1, episode: episodes[0].episode || 1 };
+  bindTitleEpisodePicker(episodes, item);
+  if (!episodes.length) {
+    row.classList.add("hidden");
+    titleRow?.classList.add("hidden");
+    return null;
+  }
+  return { season: episodes[0].season, episode: episodes[0].episode };
 }
 
 async function reloadSeriesPlayback(item, season, episode) {
@@ -246,6 +287,7 @@ async function reloadSeriesPlayback(item, season, episode) {
     item.servers = normalizePlaybackServers(resolved.servers);
     item.playSeason = season;
     item.playEpisode = episode;
+    markActiveEpisode(season, episode);
     const select = $("#player-server-select");
     select.innerHTML = item.servers.map((server, index) => `<option value="${index}">${escapeHTML(server.name)}</option>`).join("");
     renderPlayer(item, 0);
@@ -267,6 +309,9 @@ function formatPlayerClock(seconds) {
 function playerTimeline(video) {
   const duration = Number(video?.duration);
   const currentTime = Number.isFinite(video?.currentTime) ? Math.max(0, video.currentTime) : 0;
+  if (video?.dataset?.timelineMode === "incremental") {
+    return { start: 0, duration: 0, current: currentTime };
+  }
   if (Number.isFinite(duration) && duration > 0) {
     return { start: 0, duration, current: Math.min(currentTime, duration) };
   }
@@ -387,15 +432,23 @@ function dockPlayerForTitle() {
 function undockPlayer() {
   const modal = $("#player-modal");
   if (!modal) return;
+  $("#collection")?.classList.remove("title-page-open");
   modal.classList.remove("vod-docked");
   if (modal.parentElement?.id === "title-stage-player") document.body.appendChild(modal);
 }
 
 function closeModal(backdrop) {
   if (!backdrop) return;
+  if (backdrop.id === "auth-modal" && backdrop.classList.contains("auth-required")) return;
   if (backdrop.id === "player-modal") {
     if (!isRadioItem(state.activeContent)) {
       stopActivePlayback();
+      // A docked player belongs to the title page, so closing it keeps the page open.
+      if (backdrop.classList.contains("vod-docked")) {
+        backdrop.classList.add("hidden");
+        updateRadioMiniPlayer();
+        return;
+      }
       undockPlayer();
       $("#title-stage")?.classList.add("hidden");
     }
@@ -423,7 +476,12 @@ async function loadBootstrap() {
   renderAccountState();
   renderSubscriptionStatus();
   renderNavigationCounts();
-  await renderCatalog();
+  void renderCatalog().catch((error) => showToast(error.message));
+  const counts = contentCounts();
+  if (!counts.movie && !counts.series) {
+    // A harvest may still be filling an empty catalog; poll so the grid appears.
+    void loadVodCatalogStatus();
+  }
   renderPlans();
   const isAdmin = state.bootstrap.user?.role === "admin";
   $$(".admin-only").forEach((item) => item.classList.toggle("hidden", !isAdmin));
@@ -437,7 +495,7 @@ function renderAccountState() {
     ? (user.role === "admin" ? "Studio admin" : deviceAccount ? "My account" : user.email)
     : "Sign in";
   $("#logout-button").classList.toggle("hidden", !user);
-  $("#open-auth").textContent = user ? (deviceAccount ? "Manage account" : user.email) : "Studio sign-in";
+  $("#open-auth").textContent = user ? (deviceAccount ? "Manage account" : user.email) : "Sign in";
 }
 
 function renderSubscriptionStatus() {
@@ -466,32 +524,6 @@ function renderSubscriptionStatus() {
   const remaining = days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : `${minutes}m`;
   banner.textContent = `Subscription active · ${remaining} remaining`;
   state.expiryNotified = false;
-}
-
-function deviceFingerprint() {
-  const key = "ovara-device-fingerprint";
-  let fingerprint = localStorage.getItem(key);
-  if (!fingerprint) {
-    const cryptoApi = window.crypto;
-    fingerprint = cryptoApi?.randomUUID?.()
-      || (cryptoApi?.getRandomValues
-        ? Array.from(cryptoApi.getRandomValues(new Uint8Array(24)), (byte) => byte.toString(16).padStart(2, "0")).join("")
-        : `${Date.now()}-${Math.random()}-${Math.random()}`);
-    localStorage.setItem(key, fingerprint);
-  }
-  return fingerprint;
-}
-
-async function ensureDeviceAccount() {
-  if (state.bootstrap?.user) return;
-  await request("/api/device/claim", {
-    method: "POST",
-    body: JSON.stringify({
-      fingerprint: deviceFingerprint(),
-      label: navigator.userAgentData?.platform || navigator.platform || "This device",
-    }),
-  });
-  await loadBootstrap();
 }
 
 function titleLooksLikeFmRadio(title) {
@@ -644,6 +676,9 @@ function catalogQueryParams(offset, limit) {
   if (state.category && (state.view === "movies" || state.view === "series")) {
     params.set("category", state.category);
   }
+  if (!q && (state.view === "movies" || state.view === "series")) {
+    params.set("sort", "verified");
+  }
   return params;
 }
 
@@ -711,7 +746,7 @@ async function renderFilters() {
   }
   const filters = ["All countries", ...countries];
   const categoryFilters = [
-    { label: "Latest", value: "" },
+    { label: "All", value: "" },
     ...categories.map((category) => ({ label: category || "Unclassified", value: category || "Unclassified" })),
   ];
   if (!filters.includes(state.country)) state.country = "All countries";
@@ -771,8 +806,8 @@ function catalogTitles(searching) {
   const map = {
     live: ["LIVE TELEVISION", "Live TV", "Television channels only — radio has its own tab.", "channels"],
     radio: ["LIVE AUDIO", "Radio", "Internet radio from public directories — tap a station to listen.", "stations"],
-    movies: ["MOVIES", "Movies", "New and Trending picks first, followed by Ovara+ additions in newest-added order.", "movies"],
-    series: ["SERIES", "Series", "New and Trending shows first, followed by Ovara+ additions in newest-added order.", "series"],
+    movies: ["MOVIES", "Movies", "Explore IMDb-identified movies by genre and browse the full library.", "movies"],
+    series: ["SERIES", "Series", "Explore IMDb-identified series by genre and browse the full library.", "series"],
   };
   if (searching) {
     const labels = {
@@ -802,7 +837,7 @@ async function loadRecommendations(force = false) {
   hero?.classList.add("hidden");
   if (hero) hero.innerHTML = "";
   if (!force && state.recommendationShelf === cacheKey) return;
-  rowsHost.innerHTML = '<p class="recommendations-loading">Loading New, Trending, and Recently Added…</p>';
+  rowsHost.innerHTML = '<p class="recommendations-loading">Loading titles and genres…</p>';
   try {
     const params = new URLSearchParams({ limit: "18", page: String(shift) });
     if (state.category) params.set("genre", state.category);
@@ -819,7 +854,7 @@ function paintBrowseShelves(rows, note = "") {
   const hero = $("#browse-hero");
   hero?.classList.add("hidden");
   if (hero) hero.innerHTML = "";
-  const usable = (rows || []).filter((row) => row.items?.length);
+  const usable = (rows || []).filter((row) => row.items?.length || row.note);
   if (!usable.length) {
     rowsHost.innerHTML = '<p class="recommendations-empty">Nothing in this range yet. Use the library pages below.</p>';
     return;
@@ -828,20 +863,25 @@ function paintBrowseShelves(rows, note = "") {
     <section class="browse-row" id="shelf-${escapeHTML(row.id)}">
       <div class="browse-row-head">
         <div><h2>${escapeHTML(row.title)}</h2><p class="browse-row-note">${escapeHTML([row.year, state.category, row.sort].filter(Boolean).join(" · "))}</p></div>
-        <div class="browse-row-actions">
-          <button type="button" class="small-button" data-shelf-more="1">More in this order</button>
+        ${row.items?.length ? `<div class="browse-row-actions">
+          ${state.shelfShift > 1 ? '<button type="button" class="small-button" data-shelf-previous="1">Previous</button>' : ""}
+          ${row.items.length >= 18 ? '<button type="button" class="small-button" data-shelf-more="1">More in this order</button>' : ""}
           <button type="button" class="small-button" data-shelf-jump="grid">Full library</button>
-        </div>
+        </div>` : ""}
       </div>
-      <div class="browse-rail">${row.items.map(renderRecommendationCard).join("")}</div>
+      ${row.items?.length ? `<div class="browse-rail">${row.items.map(renderRecommendationCard).join("")}</div>`
+        : `<p class="browse-row-note">${escapeHTML(row.note)}</p>`}
     </section>`).join("")}`;
 }
 
 function renderRecommendationCard(item) {
   const poster = item.poster_url
-    ? `<img src="${escapeHTML(item.poster_url)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+    ? `<img src="${escapeHTML(apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`))}" alt="" loading="lazy" referrerpolicy="no-referrer">`
     : "";
-  const year = /^\d{4}$/.test(String(item.year || item.category || "")) ? ` (${escapeHTML(item.year || item.category)})` : "";
+  const rawYear = String(item.year || item.category || "");
+  const year = /^\d{4}$/.test(rawYear) && !String(item.title || "").includes(rawYear)
+    ? ` (${escapeHTML(rawYear)})` : "";
+  const tags = Array.isArray(item.tags) ? item.tags.filter((tag) => tag?.category === "genre" && tag.value) : [];
   const imdbRating = Number(item.imdb_rating);
   const tmdbRating = Number(item.vote_average);
   const score = Number.isFinite(imdbRating) && imdbRating > 0
@@ -852,6 +892,7 @@ function renderRecommendationCard(item) {
   return `<button type="button" class="recommendation-card" data-content-id="${escapeHTML(item.id || item.content_id || "")}" data-recommend-title="${escapeHTML(item.title || "")}">
     <div class="recommendation-poster">${poster}</div>
     <strong>${escapeHTML(displayTitle(item.title))}${year}</strong>
+    ${tags.length ? `<span class="recommendation-genres">${tags.slice(0, 3).map((tag) => escapeHTML(tag.value)).join(" · ")}</span>` : ""}
     ${score}
     <span>Open</span>
   </button>`;
@@ -890,6 +931,7 @@ async function renderCatalog() {
       }
       state.visibleItems = data.items || [];
       state.catalogTotal = data.total ?? state.visibleItems.length;
+      state.catalogPageSlots = data.pagination_slots ?? state.catalogTotal;
       const radioInLive = state.view === "live"
         ? state.visibleItems.filter((item) => isRadioItem(item)).map((item) => item.title)
         : [];
@@ -909,6 +951,7 @@ async function renderCatalog() {
       showToast(error.message);
       state.visibleItems = [];
       state.catalogTotal = 0;
+      state.catalogPageSlots = 0;
     } finally {
       $("#catalog-grid").classList.remove("catalog-loading");
       if (renderId === state.catalogRenderGeneration) {
@@ -920,18 +963,22 @@ async function renderCatalog() {
     state.visibleCount = 0;
     $("#catalog-grid").replaceChildren();
     if (!state.visibleItems.length) {
-      $("#catalog-pagination").replaceChildren();
+      if (usesPagedBrowse() && state.catalogPageSlots > 0) renderPagedCatalogControls(state.catalogPageSlots);
+      else $("#catalog-pagination").replaceChildren();
       $("#catalog-sentinel").classList.add("hidden");
       $("#empty-catalog").classList.remove("hidden");
       const emptyRadio = state.view === "radio"
         ? "<strong>No radio stations yet</strong>Use Studio → Sync Radio, or clear search/country filters."
         : state.view === "series"
-          ? "<strong>No verified popular series</strong>Set OVARA_TMDB_API_KEY and sync TMDB metadata to show globally ranked titles. Search to find older titles."
+          ? "<strong>No series found</strong>Try another search or filter, or add a series with a playback source."
           : state.view === "movies"
-            ? "<strong>No verified popular movies</strong>Set OVARA_TMDB_API_KEY and sync TMDB metadata to show globally ranked titles. Search to find older titles."
+            ? "<strong>No movies found</strong>Try another search or filter, or add a movie with a playback source."
             : "<strong>No matching titles</strong>Try another search or filter.";
-      $("#empty-catalog").innerHTML = emptyRadio;
+      $("#empty-catalog").innerHTML = usesPagedBrowse() && !searching && state.catalogPageSlots > 0
+        ? "<strong>No newer titles on this page</strong>Older verified titles begin on page 51 or later."
+        : emptyRadio;
       $("#catalog-grid").classList.add("hidden");
+      void loadRecommendations();
       return;
     }
     $("#empty-catalog").classList.add("hidden");
@@ -956,7 +1003,23 @@ async function renderCatalog() {
     $("#catalog-description").textContent = description;
     $("#country-browser").classList.add("hidden");
     $("#recommendations-section")?.classList.add("hidden");
-    const items = allItems.filter((item) => favorites.has(item.id));
+    let items = allItems.filter((item) => favorites.has(item.id));
+    if (usesPaginatedCatalog() && favorites.size) {
+      const renderId = ++state.catalogRenderGeneration;
+      try {
+        items = [];
+        const ids = [...favorites];
+        for (let offset = 0; offset < ids.length; offset += 10) {
+          const batch = await Promise.all(ids.slice(offset, offset + 10).map((id) =>
+            request(`/api/content/${encodeURIComponent(id)}`)));
+          items.push(...batch);
+        }
+      } catch (error) {
+        showToast(`Could not load your list: ${error.message}`);
+        return;
+      }
+      if (renderId !== state.catalogRenderGeneration || state.view !== "my-list") return;
+    }
     $("#catalog-count").textContent = items.length;
     $("#catalog-count-label").textContent = countLabel;
     state.visibleItems = items;
@@ -1039,7 +1102,7 @@ async function renderCatalog() {
         ? "Import stations with Studio → Sync Radio (Radio Browser API)."
         : state.view === "live"
           ? "Choose another country or sync live TV in Studio."
-          : "Add a TMDB API key to the server .env, then run Studio → Classify Movies & Series. Only matched titles with a playback source are shown.";
+          : "Run Studio → Sync live catalog to harvest trending movies and series.";
     empty.innerHTML = `<strong>${escapeHTML(emptyTitle)}</strong>${escapeHTML(emptyText)}`;
     return;
   }
@@ -1048,6 +1111,17 @@ async function renderCatalog() {
   state.visibleCount = 0;
   $("#catalog-grid").replaceChildren();
   appendCatalogPage();
+}
+
+function renderPagedCatalogControls(total) {
+  const pages = Math.max(1, Math.ceil(total / CATALOG_PAGE_SIZE));
+  const pageIndex = Math.min(state.catalogPage, pages - 1);
+  const button = (index, label) => {
+    const disabled = index === pageIndex || index < 0 || index >= pages;
+    return `<button type="button" class="small-button" data-catalog-page="${index}" ${disabled ? "disabled" : ""}>${label}</button>`;
+  };
+  $("#catalog-pagination").innerHTML = `${button(0, "First")}${button(pageIndex - 1, "Previous")}<span>Page ${pageIndex + 1} of ${pages}</span>${button(pageIndex + 1, "Next")}${button(pages - 1, "Last")}`;
+  $("#catalog-sentinel").classList.add("hidden");
 }
 
 async function appendCatalogPage() {
@@ -1073,12 +1147,9 @@ async function appendCatalogPage() {
   }
   grid.insertAdjacentHTML("beforeend", page.map((item) => {
     if (state.view === "radio" || isRadioItem(item)) return renderRadioCard(item);
-    const externalPoster = /^https?:\/\//i.test(item.poster_url || "");
-    const poster = externalPoster
-      ? item.poster_url
-      : item.poster_url
-        ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`)
-        : "";
+    const poster = item.poster_url
+      ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`)
+      : "";
     const titleText = displayTitle(item.title);
     const typeLabel = isRadioItem(item) ? "RADIO" : ({ live: "LIVE", movie: "MOVIE", series: "SERIES" }[item.content_type] || "TITLE");
     const displayGenre = displayContentGenre(item);
@@ -1109,14 +1180,7 @@ async function appendCatalogPage() {
   state.visibleCount += page.length;
   const totalListed = usesPaginatedCatalog() ? state.catalogTotal : state.visibleItems.length;
   if (paged) {
-    const pages = Math.max(1, Math.ceil(totalListed / CATALOG_PAGE_SIZE));
-    const pageIndex = Math.min(state.catalogPage, pages - 1);
-    const button = (index, label) => {
-      const disabled = index === pageIndex || index < 0 || index >= pages;
-      return `<button type="button" class="small-button" data-catalog-page="${index}" ${disabled ? "disabled" : ""}>${label}</button>`;
-    };
-    $("#catalog-pagination").innerHTML = `${button(0, "First")}${button(pageIndex - 1, "Previous")}<span>Page ${pageIndex + 1} of ${pages}</span>${button(pageIndex + 1, "Next")}${button(pages - 1, "Last")}`;
-    $("#catalog-sentinel").classList.add("hidden");
+    renderPagedCatalogControls(state.catalogPageSlots);
   } else {
     const hasMore = state.visibleCount < state.visibleItems.length
       || (usesPaginatedCatalog() && state.visibleItems.length < state.catalogTotal);
@@ -1139,6 +1203,7 @@ async function fillTitleStage(item) {
   const stage = $("#title-stage");
   if (!stage) return;
   stage.classList.remove("hidden");
+  $("#collection")?.classList.add("title-page-open");
   $("#title-stage-kind").textContent = item.content_type === "series" ? "SERIES" : "MOVIE";
   $("#title-stage-name").textContent = displayTitle(item.title);
   const plotEl = $("#title-stage-plot");
@@ -1161,12 +1226,15 @@ async function fillTitleStage(item) {
     imdbEl.textContent = "";
   }
   $("#title-episode-row")?.classList.toggle("hidden", item.content_type !== "series");
+  const playButton = $("#title-stage-play");
+  if (playButton) {
+    playButton.textContent = item.content_type === "series" ? "▶ Play first episode" : "▶ Play";
+    playButton.disabled = false;
+  }
   const poster = $("#title-stage-poster");
-  const posterUrl = /^https?:\/\//i.test(item.poster_url || "")
-    ? item.poster_url
-    : item.poster_url
-      ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`)
-      : "";
+  const posterUrl = item.poster_url
+    ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`)
+    : "";
   if (posterUrl) {
     poster.src = posterUrl;
     poster.classList.remove("hidden");
@@ -1186,6 +1254,26 @@ async function fillTitleStage(item) {
     /* keep the catalog description when a rating is unavailable */
   }
   stage.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function loadTitleRelated(item) {
+  const host = $("#title-related");
+  if (!host) return;
+  host.innerHTML = '<p class="recommendations-loading">Loading more titles…</p>';
+  try {
+    const kind = item.content_type === "series" ? "series" : "movies";
+    const data = await request(`/api/recommendations/${kind}?limit=18`);
+    if (state.activeContent?.id !== item.id) return;
+    const row = (data.rows || []).find((entry) => entry.id === "verified");
+    const items = (row?.items || []).filter((entry) => (entry.id || entry.content_id) !== item.id);
+    host.innerHTML = items.length
+      ? `<div class="browse-row"><div class="browse-row-head"><h2>More ${kind}</h2></div><div class="browse-rail">${items.map(renderRecommendationCard).join("")}</div></div>`
+      : '<p class="browse-row-note">No more verified titles are available here yet.</p>';
+  } catch (error) {
+    if (state.activeContent?.id === item.id) {
+      host.innerHTML = `<p class="recommendations-empty">${escapeHTML(error.message)}</p>`;
+    }
+  }
 }
 
 async function openContent(id) {
@@ -1210,6 +1298,10 @@ async function openContent(id) {
   }
   const isLive = item.content_type === "live" || isRadioItem(item);
   const isVod = item.content_type === "movie" || item.content_type === "series";
+  if (state.activeContent?.id && state.activeContent.id !== item.id) {
+    stopActivePlayback();
+    $("#player-modal")?.classList.add("hidden");
+  }
   if (isVod) {
     dockPlayerForTitle();
     void fillTitleStage(item);
@@ -1220,18 +1312,39 @@ async function openContent(id) {
   let playSeason = item.playSeason || 1;
   let playEpisode = item.playEpisode || 1;
   state.activeContent = item;
+  if (isVod) void loadTitleRelated(item);
   syncPlayerChrome(item);
   $("#player-title").textContent = displayTitle(item.title);
   const sectionLabel = isRadioItem(item) ? "RADIO" : item.content_type === "live" ? "LIVE TV" : item.content_type.toUpperCase();
   $("#player-category").textContent = `${sectionLabel}${item.country ? ` · ${item.country.toUpperCase()}` : ""}${item.category && item.content_type !== "live" ? ` · ${item.category}` : ""}`;
   if (item.content_type === "series") {
     const picked = await loadSeriesEpisodePicker(item);
+    if (!picked) return;
     playSeason = picked.season;
     playEpisode = picked.episode;
     item.playSeason = playSeason;
     item.playEpisode = playEpisode;
+    markActiveEpisode(playSeason, playEpisode);
   }
-  const needsResolution = !itemHasPlayableServers(item)
+  if (isVod) {
+    // The title page is the destination; playback starts from its play button.
+    $("#player-modal")?.classList.add("hidden");
+    $("#title-stage-play").onclick = () => void startTitlePlayback(item, playSeason, playEpisode);
+    return;
+  }
+  await startTitlePlayback(item, playSeason, playEpisode);
+}
+
+async function startTitlePlayback(item, season = 1, episode = 1) {
+  const isLive = item.content_type === "live" || isRadioItem(item);
+  const playSeason = season || 1;
+  const playEpisode = episode || 1;
+  if (item.content_type === "series") {
+    item.playSeason = playSeason;
+    item.playEpisode = playEpisode;
+    markActiveEpisode(playSeason, playEpisode);
+  }
+  const needsResolution = item.content_type === "series" || !itemHasPlayableServers(item)
     || item.servers.some(serverNeedsResolution);
   if (needsResolution) {
     if (!isLive && !item.servers.length && item.content_type !== "series") {
@@ -1320,6 +1433,8 @@ function stopActivePlayback() {
   activePlaybackCleanup = null;
   if (vodSeekCleanup) vodSeekCleanup();
   vodSeekCleanup = null;
+  activeHls = null;
+  resetQualitySelect();
   const video = $("#player-video");
   if (video) {
     video.pause();
@@ -1344,6 +1459,10 @@ function flashSeek(delta) {
 
 function seekVideoBy(video, delta) {
   if (!video || video.dataset.audioUnavailable === "embed") return;
+  if (video.dataset.timelineMode === "incremental") {
+    showToast("Seeking is unavailable for this streaming source.");
+    return;
+  }
   const timeline = playerTimeline(video);
   const now = Number.isFinite(video.currentTime) ? video.currentTime : 0;
   let target = now + delta;
@@ -1431,6 +1550,103 @@ function setPlayerFormat(label) {
   $("#player-format").textContent = label;
 }
 
+let activeHls = null;
+let activeQuality = { kind: null, apply: null };
+
+const QUALITY_LADDER = [1080, 720, 480, 360];
+
+function resetQualitySelect() {
+  const select = $("#player-quality-select");
+  activeQuality = { kind: null, apply: null };
+  if (!select) return;
+  select.innerHTML = '<option value="-1">Auto</option>';
+  select.value = "-1";
+  select.title = "";
+  select.classList.add("hidden");
+}
+
+function showQualitySelect(options, onPick) {
+  const select = $("#player-quality-select");
+  if (!select) return;
+  select.innerHTML = '<option value="-1">Auto</option>'
+    + options.map((option) => `<option value="${option.value}">${option.label}</option>`).join("");
+  select.value = "-1";
+  select.classList.remove("hidden");
+  select.onchange = () => onPick(Number(select.value));
+}
+
+let mseAacSupport = null;
+function mseSupportsAac() {
+  // Some Chromium builds (notably the VS Code Electron shell) ship without
+  // AAC-in-MSE. hls.js then fails every buffer append, so detect it up front
+  // and go straight to the transcode ladder instead of stalling first.
+  if (mseAacSupport !== null) return mseAacSupport;
+  if (!window.MediaSource?.isTypeSupported) return (mseAacSupport = true);
+  mseAacSupport = window.MediaSource.isTypeSupported('audio/mp4;codecs="mp4a.40.2"');
+  return mseAacSupport;
+}
+
+function bindQualitySelect(hls) {
+  // Live masters often omit RESOLUTION and only advertise BANDWIDTH, so fall
+  // back to bitrate labels instead of dropping every level and transcoding.
+  const levels = (hls?.levels || []).filter(
+    (level) => Number(level?.height) > 0 || Number(level?.bitrate) > 0,
+  );
+  if (levels.length < 2) {
+    resetQualitySelect();
+    return false;
+  }
+  const options = levels
+    .map((level) => ({
+      value: hls.levels.indexOf(level),
+      bitrate: Number(level?.bitrate) || 0,
+      label: Number(level?.height) > 0
+        ? `${level.height}p`
+        : `${Math.round((Number(level?.bitrate) || 0) / 1000)}k`,
+    }))
+    .sort((a, b) => b.bitrate - a.bitrate);
+  activeQuality = {
+    kind: "hls",
+    apply: (value) => {
+      // nextLevel keeps the current buffer and switches on the next fragment.
+      hls.nextLevel = value < 0 ? -1 : value;
+    },
+  };
+  showQualitySelect(options, (value) => activeQuality.apply?.(value));
+  hls.on(window.Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+    const select = $("#player-quality-select");
+    if (!select || Number(select.value) >= 0) return;
+    const level = hls.levels?.[data?.level];
+    if (level?.height) select.title = `Auto (${level.height}p)`;
+    else if (level?.bitrate) select.title = `Auto (${Math.round(level.bitrate / 1000)}k)`;
+  });
+  return true;
+}
+
+function bindTranscodeQuality(server, item, index, screen, video) {
+  const heights = (server.qualityHeights || []).filter((height) => QUALITY_LADDER.includes(height));
+  if (heights.length < 2) {
+    resetQualitySelect();
+    return;
+  }
+  activeQuality = {
+    kind: "transcode",
+    apply: (value) => {
+      const height = value < 0 ? 0 : value;
+      const resumeAt = video.currentTime;
+      const wasPlaying = !video.paused;
+      stopActivePlayback();
+      video.remove();
+      const next = createPlayerVideo(screen, item, server, "CONVERTING");
+      playTranscoded(item, index, screen, next, server, false, height, resumeAt, wasPlaying);
+    },
+  };
+  showQualitySelect(
+    heights.map((height) => ({ value: height, label: `${height}p` })),
+    (value) => activeQuality.apply?.(value),
+  );
+}
+
 function syncPlayerAudioControl(video) {
   const videoOnly = video.dataset.audioUnavailable === "true";
   const muteButton = $("#player-mute");
@@ -1492,7 +1708,7 @@ function bindVodSeek(video) {
     if (!scrubbing && timeline.duration > 0) {
       seek.value = String(Math.round((timeline.current / timeline.duration) * 1000));
     }
-    timeLabel.textContent = `${formatPlayerClock(timeline.current)} / ${formatPlayerClock(timeline.duration)}`;
+    timeLabel.textContent = `${formatPlayerClock(timeline.current)} / ${timeline.duration > 0 ? formatPlayerClock(timeline.duration) : "--:--"}`;
   };
   const onSeekInput = () => {
     scrubbing = true;
@@ -1635,14 +1851,19 @@ function createPlayerVideo(screen, item, server, format) {
   return video;
 }
 
-function playTranscoded(item, index, screen, video, server, videoOnly = false) {
+function playTranscoded(item, index, screen, video, server, videoOnly = false, height = 0, resumeAt = 0, autoplay = true) {
   if (!server.transcodeUrl) {
     item.compatibilityPlaybackFailed = true;
     playNextServer(item, index, screen);
     return;
   }
+  if (item.content_type !== "live" && !isRadioItem(item)) {
+    video.dataset.timelineMode = "incremental";
+    video.dispatchEvent(new Event("durationchange"));
+  }
   const withQuery = (key, value) =>
-    `${server.transcodeUrl}${server.transcodeUrl.includes("?") ? "&" : "?"}${key}=${value}`;
+    `${server.transcodeUrl}${server.transcodeUrl.includes("?") ? "&" : "?"}${key}=${value}`
+    + (height ? `&h=${height}` : "");
   const tracks = videoOnly
     ? [{ kind: "video", mediaType: 'video/webm; codecs="vp8"', url: withQuery("video_only", "1") }]
     : [
@@ -1686,6 +1907,14 @@ function playTranscoded(item, index, screen, video, server, videoOnly = false) {
     item.videoCodecUnsupported = false;
     item.compatibilityPlaybackFailed = false;
     $("#player-loading").classList.add("hidden");
+    if (resumeAt > 0) {
+      try {
+        video.currentTime = resumeAt;
+      } catch {
+        /* seek before the buffer exists is harmless */
+      }
+    }
+    if (!autoplay) video.pause();
   };
   video.addEventListener("error", showError, { once: true });
   video.addEventListener("playing", ready);
@@ -1805,6 +2034,8 @@ function renderPlayer(item, index) {
   }
   let video = createPlayerVideo(screen, item, server, format);
   if (server.directUrl) {
+    const audioOnly = isRadioItem(item) || server.audioOnly === true;
+    const source = server.streamUrl || server.directUrl;
     const directTimer = setTimeout(() => {
       if (!video.videoWidth || !video.videoHeight) {
         video.pause();
@@ -1814,24 +2045,29 @@ function renderPlayer(item, index) {
       }
     }, 10000);
     activePlaybackCleanup = () => clearTimeout(directTimer);
+    const directReady = () => {
+      clearTimeout(directTimer);
+      $("#player-loading").classList.add("hidden");
+    };
     video.addEventListener("loadedmetadata", () => {
-      if (video.videoWidth && video.videoHeight) {
-        clearTimeout(directTimer);
-        $("#player-loading").classList.add("hidden");
-      }
+      if (video.videoWidth && video.videoHeight) directReady();
     });
+    // Audio-only stations never report a video size, so "playing" is the signal.
+    video.addEventListener("playing", directReady, { once: true });
     video.addEventListener("error", () => {
       clearTimeout(directTimer);
       stopActivePlayback();
       video.remove();
       playTranscoded(item, index, screen, createPlayerVideo(screen, item, server, "CONVERTING"), server);
     }, { once: true });
-    video.src = server.directUrl;
+    if (audioOnly) video.dataset.audioOnly = "true";
+    video.src = source;
     playVideo(video);
     return;
   }
   if (server.dashUrl) {
     playTranscoded(item, index, screen, video, server);
+    bindTranscodeQuality(server, item, index, screen, video);
     return;
   }
   if (server.proxyUrl) {
@@ -1846,10 +2082,17 @@ function renderPlayer(item, index) {
       video.remove();
       video = createPlayerVideo(screen, item, server, "CONVERTING");
       playTranscoded(item, index, screen, video, server);
+      bindTranscodeQuality(server, item, index, screen, video);
     };
     const startHls = () => {
       if (window.Hls && window.Hls.isSupported()) {
         const isLive = item.content_type === "live" || isRadioItem(item);
+        if (!mseSupportsAac()) {
+          // No AAC-in-MSE here, so every HLS append would fail. Skip straight
+          // to the transcode ladder rather than burning the stall timer.
+          tryTranscode();
+          return;
+        }
         const hls = new window.Hls({
           enableWorker: true,
           lowLatencyMode: isLive,
@@ -1872,14 +2115,21 @@ function renderPlayer(item, index) {
         activePlaybackCleanup = () => {
           clearTimeout(stallTimer);
           hls.destroy();
+          if (activeHls === hls) activeHls = null;
         };
         activePlaybackCleanup.seekToLiveEdge = () => {
           if (hls.liveSyncPosition !== null && Number.isFinite(hls.liveSyncPosition)) video.currentTime = hls.liveSyncPosition;
           else seekToLiveEdge(video);
         };
+        activeHls = hls;
         hls.loadSource(server.proxyUrl);
         hls.attachMedia(video);
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => playVideo(video));
+        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          // A single-rendition manifest has nothing to switch between, so offer
+          // the transcode ladder instead of hiding quality control entirely.
+          if (!bindQualitySelect(hls)) bindTranscodeQuality(server, item, index, screen, video);
+          playVideo(video);
+        });
         video.addEventListener("playing", () => {
           clearTimeout(stallTimer);
           item.videoCodecUnsupported = false;
@@ -1888,6 +2138,21 @@ function renderPlayer(item, index) {
         hls.on(window.Hls.Events.ERROR, (_event, data) => {
           if (data && data.fatal) {
             if (data.details === "manifestIncompatibleCodecsError") item.videoCodecUnsupported = true;
+            // A dead manifest means the station itself is down; transcoding it
+            // would just stall on the same URL, so move to the next server.
+            if (data.details === "manifestLoadError" || data.details === "manifestParsingError") {
+              clearTimeout(stallTimer);
+              stopActivePlayback();
+              playNextServer(item, index, screen);
+              return;
+            }
+            // The browser cannot decode this rendition (common on builds without
+            // AAC-in-MSE). Waiting for the stall timer just delays the fallback.
+            if (data.details === "bufferAddCodecError" || data.details === "bufferAppendError") {
+              clearTimeout(stallTimer);
+              tryTranscode();
+              return;
+            }
             tryTranscode();
           }
         });
@@ -1925,16 +2190,17 @@ function renderPlayer(item, index) {
   showPlaybackUnavailable(item, screen);
 }
 
-function navigate(view, updateUrl = true) {
+function navigate(view) {
   if (view === "admin" && state.bootstrap?.user?.role !== "admin") {
     showToast("Admin access required.");
     return;
   }
-  const desiredPath = view === "admin" ? "/admin" : "/home";
-  if (updateUrl && window.location.pathname !== desiredPath) {
-    window.history.pushState({ ovaraRoute: desiredPath }, "", desiredPath);
-  }
   const previousView = state.view;
+  if ($("#collection")?.classList.contains("title-page-open")) {
+    closeModal($("#player-modal"));
+    undockPlayer();
+    $("#title-stage")?.classList.add("hidden");
+  }
   state.view = view;
   if (previousView !== view) {
     if (previousView === "radio" && view !== "radio") stopRadioPlayback();
@@ -1989,14 +2255,14 @@ function navigate(view, updateUrl = true) {
 }
 
 function renderPlans(account = null) {
-  const planLabels = { weekly: "/ week", monthly: "/ month", yearly: "/ year" };
+  const planLabels = { weekly: "/ week", monthly: "/ month", semiannual: "/ 6 months", yearly: "/ year" };
   const planData = Object.entries(state.bootstrap?.plans || {}).map(([key, local]) => ({
     key,
     label: local.label,
     price: `${Number(local.amount).toLocaleString()} ${local.currency}`,
     period: planLabels[key] || "",
     seats: local.seats || 4,
-    note: `${local.seats || 4} devices included.`,
+    note: `Planned limit: ${local.seats || 4} simultaneous viewers (not yet enforced). Confirm the final amount at checkout.`,
   }));
   const subscription = account?.subscription || state.bootstrap?.subscription;
   const active = Boolean(subscription?.active)
@@ -2006,33 +2272,45 @@ function renderPlans(account = null) {
     ? `Active ${planData.find((plan) => plan.key === subscription.plan_key)?.label || ""} plan · renews or ends ${formatDate(subscription.expires_at)}`
     : subscription?.expires_at
       ? "Your subscription has expired. Choose a plan to renew access."
-      : state.bootstrap.user ? "No active plan. Choose a plan to start secure checkout." : "Device account is being set up.";
+      : state.bootstrap.user ? "No active plan. Choose a plan to start secure checkout." : "Sign in to choose a plan.";
+  const rails = (state.bootstrap?.payment_rails || []).filter((rail) => RAIL_LABELS[rail]);
+  const railButtons = (plan, index) => {
+    const style = index === 1 ? "button-primary" : "button-quiet";
+    const label = active ? "Renew" : "Choose plan";
+    if (!rails.length) {
+      return `<button class="button ${style}" data-subscribe="${plan.key}" data-rail="nardopay">${label}<b>→</b></button>`;
+    }
+    return rails.map((rail) => `
+      <button class="button ${style}" data-subscribe="${plan.key}" data-rail="${rail}">${label} · ${RAIL_LABELS[rail]}<b>→</b></button>`).join("");
+  };
   $("#plans-grid").innerHTML = planData.map((plan, index) => `
     <article class="plan-card ${index === 1 ? "featured" : ""}">
       <div class="plan-label">${escapeHTML(plan.label)}</div><div class="plan-price">${escapeHTML(plan.price)}<small> ${escapeHTML(plan.period)}</small></div>
       <p class="plan-note">${plan.note}</p>
-      <button class="button ${index === 1 ? "button-primary" : "button-quiet"}" data-subscribe="${plan.key}">${active ? "Renew plan" : "Choose plan"}<b>→</b></button>
+      ${railButtons(plan, index)}
     </article>`).join("");
-  $$("[data-subscribe]").forEach((button) => button.addEventListener("click", () => subscribe(button.dataset.subscribe)));
-  const devices = account?.devices || state.bootstrap?.devices || [];
-  const pairingCode = account?.pairing_code || state.bootstrap?.pairing_code || "";
+  $$("[data-subscribe]").forEach((button) => button.addEventListener("click", () => subscribe(button.dataset.subscribe, button.dataset.rail)));
   const deviceHost = $("#device-share");
   if (deviceHost) {
     deviceHost.innerHTML = state.bootstrap?.user?.role === "admin" ? "" : `
       <h2>Devices</h2>
-      <p>${devices.length} device${devices.length === 1 ? "" : "s"} connected · up to 4 devices per subscription</p>
-      ${pairingCode && active ? `<p class="device-code">Share code <strong>${escapeHTML(pairingCode)}</strong></p>` : ""}
-      ${devices.length ? `<ul class="device-list">${devices.map((device) => `<li><span>${escapeHTML(device.label || "Device")}</span><small>${escapeHTML(device.ip || "IP unavailable")} · last active ${escapeHTML(formatDate(device.last_seen))}</small></li>`).join("")}</ul>` : ""}
-      <form id="device-pair-form" class="device-pair-form">
-        <label for="device-pair-code">Join another device</label>
-        <div><input id="device-pair-code" name="code" maxlength="16" autocomplete="off" placeholder="Enter the account's device code" required><button class="small-button" type="submit">Join</button></div>
-        <p class="form-message" id="device-pair-message" aria-live="polite"></p>
-      </form>`;
+      <p>Sign in with your email and password on your other devices. Device-code sign-in is coming soon.</p>
+      ${account?.referral_code ? `<h2>Refer a friend</h2>
+      <p>Share your code. After their first confirmed payment, you both receive extra subscription time: 7 days for weekly, 14 for monthly, 21 for six months, or 30 for yearly.</p>
+      <p><strong>${escapeHTML(account.referral_code)}</strong> <button type="button" class="small-button" id="copy-referral-code">Copy code</button></p>` : ""}`;
+    $("#copy-referral-code")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(account.referral_code);
+        showToast("Referral code copied.");
+      } catch {
+        showToast("Could not copy the code. Select and copy it manually.");
+      }
+    });
   }
   $("#invoice-area").innerHTML = "";
   if (account?.payments?.length) {
     $("#invoice-area").innerHTML = `<h3>Payment status</h3>${account.payments.map((payment) => `
-      <div class="invoice-row"><span>${escapeHTML(planData.find((plan) => plan.key === payment.plan_key)?.label || payment.plan_key)} · ${formatDate(payment.created_at)}</span><span>${Number(payment.amount).toLocaleString()} ${escapeHTML(payment.currency)} · ${escapeHTML(payment.status)}</span></div>`).join("")}`;
+      <div class="invoice-row"><span>${escapeHTML(planData.find((plan) => plan.key === payment.plan_key)?.label || payment.plan_key)} · ${formatDate(payment.created_at)}</span><span>Base price: ${Number(payment.amount).toLocaleString()} ${escapeHTML(payment.currency)} · ${escapeHTML(payment.status)}</span></div>`).join("")}`;
   }
 }
 
@@ -2047,8 +2325,8 @@ function paintPriceBook() {
   const rowsHtml = Object.entries(plans).map(([key, plan]) => `
     <tr><td>${escapeHTML(plan.label)}</td><td>${Number(plan.amount).toLocaleString()} ${escapeHTML(plan.currency)}</td><td>${plan.seats} devices</td></tr>`).join("");
   host.innerHTML = `<h2>Subscription prices</h2>
-    <p>NardoPay currently charges in the currency configured on the merchant account (TZS). All plans include up to 4 devices; renewal is manual.</p>
-    <div class="price-book-scroll"><table><thead><tr><th>Plan</th><th>Checkout price</th><th>Devices</th></tr></thead>
+    <p>Estimated totals assume a 17% NardoPay fee; actual fees may vary by payment method. Check the final amount on NardoPay before paying. Charges are in TZS; the planned four-viewer limit is not yet enforced and renewal is manual.</p>
+    <div class="price-book-scroll"><table><thead><tr><th>Plan</th><th>Estimated total</th><th>Devices</th></tr></thead>
     <tbody>${rowsHtml}</tbody></table></div>`;
 }
 
@@ -2065,36 +2343,17 @@ async function loadAccount() {
   }
 }
 
-async function pairDevice(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const message = $("#device-pair-message");
-  message.textContent = "";
-  try {
-    await request("/api/device/pair", {
-      method: "POST",
-      body: JSON.stringify({ code: form.elements.code.value.trim() }),
-    });
-    await loadBootstrap();
-    const account = await request("/api/account");
-    renderPlans(account);
-    showToast("This device is now linked to the subscription.");
-  } catch (error) {
-    message.textContent = error.message;
-  }
-}
-
-async function subscribe(plan) {
+async function subscribe(plan, rail = "nardopay") {
   if (!state.bootstrap.user) {
-    showToast("Your device account is still being set up. Please try again.");
+    showToast("Please sign in first.");
     return;
   }
   try {
-    const result = await request("/api/payments/nardopay/checkout", {
+    const result = await request(`/api/payments/${rail}/checkout`, {
       method: "POST",
       body: JSON.stringify({ plan }),
     });
-    if (!result.checkout_url) throw new Error("NardoPay did not return a checkout link.");
+    if (!result.checkout_url) throw new Error("The payment provider did not return a checkout link.");
     window.location.assign(result.checkout_url);
   } catch (error) {
     showToast(error.message);
@@ -2109,11 +2368,19 @@ function formatDate(value) {
 
 async function loadAdminLinks() {
   if (state.bootstrap.user?.role !== "admin") return;
-  const query = $("#admin-content-search").value.trim().toLowerCase();
-  const allItems = state.bootstrap.content;
-  const items = allItems.filter((item) => `${item.title} ${item.country} ${item.content_type}`.toLowerCase().includes(query));
-  const visibleItems = items.slice(0, 50);
-  $("#admin-content-count").textContent = `${items.length} matches of ${allItems.length} entries${items.length > visibleItems.length ? " · showing first 50" : ""}`;
+  const query = $("#admin-content-search").value.trim();
+  let visibleItems;
+  let total;
+  try {
+    const data = await request(`/api/admin/content?${new URLSearchParams({ q: query })}`);
+    if (query !== $("#admin-content-search").value.trim()) return;
+    visibleItems = data.items;
+    total = data.total;
+  } catch (error) {
+    $("#admin-list").textContent = `Could not load catalog: ${error.message}`;
+    return;
+  }
+  $("#admin-content-count").textContent = `${total} matches${total > visibleItems.length ? " · showing first 50" : ""}`;
   $("#admin-list").innerHTML = visibleItems.length ? visibleItems.map((item) => `
     <div class="admin-item"><div class="admin-item-title">${escapeHTML(displayTitle(item.title))}<small>${escapeHTML(item.country || "Country not provided")}</small></div>
       <div class="admin-item-status"><strong>${escapeHTML({ live: "Live channel", movie: "Movie", series: "Series" }[item.content_type] || "Title")}</strong>${item.enabled ? "Published" : "Hidden"} · ${item.servers.length} server${item.servers.length === 1 ? "" : "s"}</div>
@@ -2143,6 +2410,7 @@ async function loadFgcodeStatus() {
       : "<strong>VOD</strong> · configure an authorized wrapper in server <code>.env</code>";
     $("#fgcode-status").innerHTML = `${moviebox} · <strong>IPTV-org</strong> live TV only · ${status.host_allowlist.join(", ") || "publish only sources you may distribute"}`;
     void loadVodMetadataStatus();
+    void loadVodCatalogStatus();
   } catch (error) {
     $("#fgcode-status").textContent = error.message;
   }
@@ -2155,16 +2423,16 @@ async function loadVodMetadataStatus() {
     const status = await request("/api/admin/catalog/metadata-status");
     const summary = status.last_summary;
     if (!status.configured) {
-      statusElement.textContent = "TMDB key not configured · add OVARA_TMDB_API_KEY to the server .env";
+      statusElement.textContent = "Metadata updaters are not installed on the server.";
     } else if (status.running) {
-      statusElement.textContent = `Classifying titles · ${status.pending} still pending`;
+      statusElement.textContent = "Refreshing Wikidata movies and TVmaze series…";
       setTimeout(loadVodMetadataStatus, 4000);
     } else if (status.last_error) {
       statusElement.textContent = `Metadata error: ${status.last_error}`;
     } else if (summary) {
-      statusElement.textContent = `Last batch: ${summary.matched} matched, ${summary.unmatched} unmatched, ${summary.rejected} junk skipped · ${status.pending} pending`;
+      statusElement.textContent = `Last refresh: ${summary.identified} IMDb-identified titles`;
     } else {
-      statusElement.textContent = `${status.verified} verified titles · ${status.pending} waiting`;
+      statusElement.textContent = `${status.verified} IMDb-identified titles`;
     }
   } catch (error) {
     statusElement.textContent = error.message;
@@ -2247,6 +2515,54 @@ async function syncMoviebox() {
   }
 }
 
+async function syncVodCatalog() {
+  const button = $("#vod-catalog-sync");
+  if (!button) return;
+  button.disabled = true;
+  button.textContent = "Syncing…";
+  try {
+    await request("/api/admin/catalog/vod-catalog-sync", { method: "POST", body: "{}" });
+    showToast("Live catalog sync started. Trending and new-release rows refresh as it runs.");
+    void loadVodCatalogStatus();
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Sync live catalog";
+  }
+}
+
+let vodCatalogWasRunning = false;
+
+async function loadVodCatalogStatus() {
+  const statusElement = $("#vod-catalog-status");
+  if (!statusElement) return;
+  try {
+    const status = await request("/api/admin/catalog/vod-catalog-status");
+    const summary = status.last_summary;
+    if (status.running) {
+      vodCatalogWasRunning = true;
+      statusElement.textContent = "Harvesting the live catalog…";
+      setTimeout(loadVodCatalogStatus, 4000);
+    } else if (vodCatalogWasRunning) {
+      // The catalog grew while the page was open, so the cached bootstrap is stale.
+      vodCatalogWasRunning = false;
+      await loadBootstrap();
+      if (summary) {
+        statusElement.textContent = `Last live sync: ${summary.imported} added, ${summary.merged} merged, ${summary.total} movies/series. Auto-refresh every ${status.refresh_minutes} min.`;
+      }
+    } else if (status.last_error) {
+      statusElement.textContent = `Live catalog error: ${status.last_error}`;
+    } else if (summary) {
+      statusElement.textContent = `Last live sync: ${summary.imported} added, ${summary.merged} merged, ${summary.total} movies/series. Auto-refresh every ${status.refresh_minutes} min.`;
+    } else {
+      statusElement.textContent = `Live catalog ready · auto-refresh every ${status.refresh_minutes} min · servers ${status.embed_hosts.join(", ")}`;
+    }
+  } catch (error) {
+    statusElement.textContent = error.message;
+  }
+}
+
 async function syncVodMetadata() {
   const button = $("#vod-metadata-sync");
   if (!button) return;
@@ -2254,7 +2570,7 @@ async function syncVodMetadata() {
   button.textContent = "Starting…";
   try {
     await request("/api/admin/catalog/metadata-sync", { method: "POST", body: "{}" });
-    showToast("TMDB metadata classification started for up to 500 playable titles.");
+    showToast("Wikidata and TVmaze metadata refresh started.");
     void loadVodMetadataStatus();
   } catch (error) {
     showToast(error.message);
@@ -2314,7 +2630,7 @@ async function loadSubscribers() {
     $("#subscriber-table").innerHTML = `<table><thead><tr><th>Subscriber</th><th>Plan</th><th>Started</th><th>Remaining</th><th>Status</th></tr></thead><tbody>${subscribers.map((subscriber) => {
       const expiry = subscriber.expires_at ? new Date(subscriber.expires_at) : null;
       const days = expiry ? Math.max(0, Math.ceil((expiry - new Date()) / 86400000)) : 0;
-      const plan = subscriber.plan_key ? ({ weekly: "Weekly", monthly: "Monthly", yearly: "Yearly" }[subscriber.plan_key] || subscriber.plan_key) : "—";
+      const plan = subscriber.plan_key ? ({ weekly: "Weekly", monthly: "Monthly", semiannual: "Six months", yearly: "Yearly" }[subscriber.plan_key] || subscriber.plan_key) : "—";
       const status = expiry && expiry > new Date() ? "Active" : subscriber.plan_key ? "Expired" : "Unsubscribed";
       return `<tr><td>${escapeHTML(subscriber.email)}</td><td>${escapeHTML(plan)}</td><td>${formatDate(subscriber.started_at)}</td><td>${subscriber.plan_key ? `${days} days` : "—"}</td><td>${status}</td></tr>`;
     }).join("")}</tbody></table>`;
@@ -2333,10 +2649,16 @@ async function loadAudit() {
   }
 }
 
-function openLinkEditor(id) {
-  const item = id
-    ? state.bootstrap.content.find((entry) => entry.id === id)
-    : { title: "", content_type: "live", country: "", poster_url: "", enabled: 1, description: "", servers: [] };
+async function openLinkEditor(id) {
+  let item;
+  try {
+    item = id
+      ? await request(`/api/content/${encodeURIComponent(id)}`)
+      : { title: "", content_type: "live", country: "", poster_url: "", enabled: 1, description: "", servers: [] };
+  } catch (error) {
+    showToast(error.message);
+    return;
+  }
   if (!item) return;
   state.editingContent = item;
   $("#link-title").textContent = id ? `Manage · ${displayTitle(item.title)}` : "Add catalog entry";
@@ -2419,13 +2741,14 @@ function setAuthMode(mode) {
   const username = $("#username-field");
   const password = $("#auth-form [name=password]");
   const isRegister = mode === "register";
-  $("#identity-label").firstChild.textContent = isRegister ? "Email address" : "Email or username";
+  $("#identity-label").firstChild.textContent = isRegister ? "Email address" : "Email address or admin";
   identity.type = isRegister ? "email" : "text";
-  identity.placeholder = isRegister ? "you@example.com" : "you@example.com or username";
+  identity.placeholder = isRegister ? "you@example.com" : "you@example.com or admin";
   identity.autocomplete = isRegister ? "email" : "username";
-  username.classList.toggle("hidden", !isRegister);
-  $("#username-field input").required = isRegister;
+  username.classList.add("hidden");
+  $("#username-field input").required = false;
   $("#remember-field").classList.toggle("hidden", isRegister);
+  $("#referral-code-field").classList.toggle("hidden", !isRegister);
   password.autocomplete = isRegister ? "new-password" : "current-password";
   $("#auth-submit").innerHTML = `${isRegister ? "Create account" : "Sign in"} <b>→</b>`;
   $("#auth-message").textContent = "";
@@ -2440,17 +2763,27 @@ async function submitAuth(event) {
   message.textContent = "";
   const isRegister = state.authMode === "register";
   const body = isRegister
-    ? { email: identity, username: form.elements.username.value.trim(), password }
+    ? { email: identity, password, referral_code: form.elements.referral_code.value.trim() }
     : { identity, password, remember: form.elements.remember.checked };
   try {
-    await request(isRegister ? "/api/auth/register" : "/api/auth/login", {
+    const result = await request(isRegister ? "/api/auth/register" : "/api/auth/login", {
       method: "POST", body: JSON.stringify(body),
     });
+    if (isRegister) {
+      verificationEmail = identity;
+      form.elements.password.value = "";
+      showPasswordReset("verify");
+      $("#verify-email-message").textContent = result.message;
+      return;
+    }
+    await loadBootstrap();
+    if (!state.bootstrap.user) throw new Error("Your session could not be established. Please check your browser's cookie settings.");
+    $("#auth-modal").classList.remove("auth-required");
+    $("#app-shell").inert = false;
     closeModal($("#auth-modal"));
     form.reset();
     setAuthMode("login");
-    await loadBootstrap();
-    showToast(isRegister ? "Device account created. Choose a plan to activate access." : "You’re signed in.");
+    showToast("You’re signed in.");
     if (state.bootstrap.user.role === "admin") navigate("admin");
     else navigate("plan");
   } catch (error) {
@@ -2463,9 +2796,89 @@ async function logout() {
     await request("/api/auth/logout", { method: "POST", body: "{}" });
     await loadBootstrap();
     navigate("live");
+    requireSignIn();
     showToast("You’re signed out.");
   } catch (error) {
     showToast(error.message);
+  }
+}
+
+let passwordResetToken = "";
+let verificationEmail = "";
+
+function showPasswordReset(mode) {
+  $("#auth-form").classList.toggle("hidden", mode !== "login");
+  $("#forgot-password").classList.toggle("hidden", mode !== "login");
+  $("#reset-request-form").classList.toggle("hidden", mode !== "request");
+  $("#reset-complete-form").classList.toggle("hidden", mode !== "complete");
+  $("#verify-email-form").classList.toggle("hidden", mode !== "verify");
+  $(".auth-tabs").classList.toggle("hidden", mode !== "login");
+}
+
+async function verifyEmail(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const message = $("#verify-email-message");
+  message.textContent = "";
+  try {
+    await request("/api/auth/register/verify", {
+      method: "POST",
+      body: JSON.stringify({ email: verificationEmail, code: form.elements.code.value.trim() }),
+    });
+    await loadBootstrap();
+    if (!state.bootstrap.user) throw new Error("Your email was verified, but your session could not be established. Please sign in.");
+    verificationEmail = "";
+    form.reset();
+    $("#auth-modal").classList.remove("auth-required");
+    $("#app-shell").inert = false;
+    closeModal($("#auth-modal"));
+    showPasswordReset("login");
+    setAuthMode("login");
+    navigate("plan");
+    showToast("Email verified. Choose a plan to get started.");
+  } catch (error) {
+    message.textContent = error.message;
+  }
+}
+
+function requireSignIn() {
+  $("#app-shell").inert = true;
+  $("#auth-modal").classList.add("auth-required");
+  if (!$("#intro")?.classList.contains("hidden")) {
+    $("#auth-modal .modal-mark .mini-mark").classList.add("intro-destination");
+  }
+  showModal("auth-modal");
+}
+
+async function requestPasswordReset(event) {
+  event.preventDefault();
+  const message = $("#reset-request-message");
+  message.textContent = "";
+  try {
+    const result = await request("/api/auth/password-reset/request", {
+      method: "POST", body: JSON.stringify({ email: event.currentTarget.elements.email.value.trim() }),
+    });
+    message.textContent = result.message;
+  } catch (error) {
+    message.textContent = error.message;
+  }
+}
+
+async function finishPasswordReset(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const message = $("#reset-complete-message");
+  message.textContent = "";
+  try {
+    await request("/api/auth/password-reset/complete", {
+      method: "POST", body: JSON.stringify({ token: passwordResetToken, password: form.elements.password.value }),
+    });
+    passwordResetToken = "";
+    form.reset();
+    showPasswordReset("login");
+    $("#auth-message").textContent = "Password updated. Sign in with your new password.";
+  } catch (error) {
+    message.textContent = error.message;
   }
 }
 
@@ -2484,9 +2897,6 @@ function wireEvents() {
       localStorage.setItem("ovara-favorites", JSON.stringify([...favorites]));
       void renderCatalog();
     }
-  });
-  $("#device-share")?.addEventListener("submit", (event) => {
-    if (event.target.id === "device-pair-form") void pairDevice(event);
   });
   $("#expiry-banner")?.addEventListener("click", (event) => {
     if (event.target.closest("[data-renew-subscription]")) navigate("plan");
@@ -2525,11 +2935,26 @@ function wireEvents() {
   $("#account-chip").addEventListener("click", () => state.bootstrap.user ? navigate("plan") : showModal("auth-modal"));
   $("#logout-button").addEventListener("click", logout);
   $("#auth-form").addEventListener("submit", submitAuth);
+  $("#forgot-password").addEventListener("click", () => showPasswordReset("request"));
+  $("#reset-request-form").addEventListener("submit", requestPasswordReset);
+  $("#reset-complete-form").addEventListener("submit", finishPasswordReset);
+  $("#verify-email-form").addEventListener("submit", verifyEmail);
+  $("#verify-email-back").addEventListener("click", () => {
+    verificationEmail = "";
+    showPasswordReset("login");
+    setAuthMode("login");
+  });
+  $$(".wordmark, .mobile-brand").forEach((link) => link.addEventListener("click", (event) => {
+    event.preventDefault();
+    navigate("live");
+  }));
+  $$("[data-reset-back]").forEach((button) => button.addEventListener("click", () => showPasswordReset("login")));
   $("#link-form").addEventListener("submit", saveLinks);
   $("#import-form").addEventListener("submit", importManifest);
   $("#import-manifest").addEventListener("click", () => showModal("import-modal"));
   $("#add-server").addEventListener("click", () => addLinkRow());
   $("#moviebox-sync")?.addEventListener("click", syncMoviebox);
+  $("#vod-catalog-sync")?.addEventListener("click", syncVodCatalog);
   $("#vod-metadata-sync")?.addEventListener("click", syncVodMetadata);
   $("#radio-sync")?.addEventListener("click", syncRadio);
   $("#fgcode-sync").addEventListener("click", syncFgcode);
@@ -2559,13 +2984,25 @@ function wireEvents() {
   });
   $("#title-stage-close")?.addEventListener("click", () => {
     const modal = $("#player-modal");
-    if (modal && !modal.classList.contains("hidden")) closeModal(modal);
-    else {
-      undockPlayer();
-      $("#title-stage")?.classList.add("hidden");
+    if (modal && !modal.classList.contains("hidden")) {
+      stopActivePlayback();
+      modal.classList.add("hidden");
     }
+    undockPlayer();
+    $("#title-stage")?.classList.add("hidden");
+    state.activeContent = null;
+  });
+  $("#title-related")?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-content-id]");
+    if (button?.dataset.contentId) void openContent(button.dataset.contentId);
   });
   $("#recommendations-section")?.addEventListener("click", (event) => {
+    const previous = event.target.closest("[data-shelf-previous]");
+    if (previous) {
+      state.shelfShift = Math.max(1, (state.shelfShift || 1) - 1);
+      void loadRecommendations(true);
+      return;
+    }
     const more = event.target.closest("[data-shelf-more]");
     if (more) {
       state.shelfShift = Math.min(500, (state.shelfShift || 1) + 1);
@@ -2598,7 +3035,7 @@ function wireEvents() {
   });
 }
 
-async function startApp(pathname = window.location.pathname) {
+async function startApp() {
   if (appStarted) return;
   appStarted = true;
   wireEvents();
@@ -2606,19 +3043,26 @@ async function startApp(pathname = window.location.pathname) {
   $("#app-shell").inert = true;
   try {
     await loadBootstrap();
-    if (!state.bootstrap.user) await ensureDeviceAccount();
+    if (state.bootstrap.user?.email?.endsWith("@ovara.device")) {
+      await request("/api/auth/logout", { method: "POST", body: "{}" });
+      await loadBootstrap();
+    }
     renderPlans();
-    if (pathname === "/admin") {
-      if (state.bootstrap.user?.role === "admin") {
-        navigate("admin", false);
-      } else {
-        showModal("auth-modal");
-      }
+    if (passwordResetToken) {
+      showPasswordReset("complete");
+      requireSignIn();
+    } else if (!state.bootstrap.user) {
+      requireSignIn();
+    } else if (state.bootstrap.user.role === "admin") {
+      navigate("admin");
+      $("#app-shell").inert = false;
+    } else {
+      $("#app-shell").inert = false;
     }
   } catch (error) {
     $("#catalog-grid").innerHTML = `<div class="loading">Could not connect to the local API: ${escapeHTML(error.message)}</div>`;
-  } finally {
-    $("#app-shell").inert = false;
+    requireSignIn();
+    $("#auth-message").textContent = `Unable to load your session: ${error.message}`;
   }
   setInterval(renderSubscriptionStatus, 1000);
   setInterval(() => {
@@ -2629,11 +3073,10 @@ async function startApp(pathname = window.location.pathname) {
   }, 8 * 60 * 1000);
 }
 
-function showRoute(pathname = window.location.pathname) {
-  const route = pathname.replace(/\/+$/, "") || "/";
+function showRoute(showChooser) {
   const welcome = $("#welcome-screen");
   const appShell = $("#app-shell");
-  if (route === "/") {
+  if (showChooser) {
     welcome?.classList.remove("hidden");
     appShell?.classList.add("hidden");
     appShell.inert = true;
@@ -2643,36 +3086,72 @@ function showRoute(pathname = window.location.pathname) {
   appShell?.classList.remove("hidden");
   appShell.inert = false;
   if (!appStarted) {
-    void startApp(route);
+    void startApp();
     return;
-  }
-  if (route === "/admin") {
-    if (state.bootstrap?.user?.role === "admin") navigate("admin", false);
-    else showModal("auth-modal");
-  } else {
-    navigate("live", false);
   }
 }
 
-window.addEventListener("popstate", () => showRoute());
+const resetFragment = new URLSearchParams(window.location.hash.slice(1));
+passwordResetToken = resetFragment.get("reset") || "";
+const legacyPath = window.location.pathname !== "/";
+if (legacyPath || window.location.search || window.location.hash) window.history.replaceState(window.history.state, "", "/");
 $("#continue-to-web")?.addEventListener("click", () => {
-  if (window.location.pathname !== "/home") {
-    window.history.pushState({ ovaraRoute: "/home" }, "", "/home");
-  }
-  $("#welcome-screen")?.classList.add("hidden");
-  $("#app-shell")?.classList.remove("hidden");
-  void startApp("/home");
+  showRoute(false);
 });
 $$("[data-apk]").forEach((link) => {
-  const url = String(APK_DOWNLOADS[link.dataset.apk] || "").trim();
   const status = $("[data-apk-status]", link);
-  if (url && /^https:\/\//i.test(url)) {
-    link.href = url;
+  if (/^https:\/\//i.test(APK_DOWNLOAD_URL)) {
+    link.href = APK_DOWNLOAD_URL;
     link.removeAttribute("aria-disabled");
     link.setAttribute("download", "");
-    if (status) status.textContent = "Download APK";
+    if (status) status.textContent = "Download the APK";
   } else {
     link.addEventListener("click", (event) => event.preventDefault());
   }
 });
-showRoute();
+showRoute(!legacyPath && !passwordResetToken && window.matchMedia("(max-width: 760px)").matches);
+
+function playIntro() {
+  const intro = $("#intro");
+  const brand = $(".intro-brand", intro);
+  const cornerTarget = $("#welcome-screen:not(.hidden) .mini-mark") ||
+    (window.matchMedia("(max-width: 760px)").matches
+      ? $(".mobile-brand .mini-mark")
+      : $(".sidebar .wordmark .mini-mark"));
+  if (!intro || !brand || !cornerTarget || window.matchMedia("(prefers-reduced-motion: reduce)").matches || !brand.animate) {
+    intro?.classList.add("hidden");
+    return;
+  }
+  cornerTarget.classList.add("intro-destination");
+  const finishIntro = () => {
+    $$(".intro-destination").forEach((target) => target.classList.remove("intro-destination"));
+    intro.classList.add("hidden");
+  };
+  window.setTimeout(finishIntro, 6300);
+  window.setTimeout(() => intro.classList.add("retracting"), 3200);
+  window.setTimeout(() => {
+    const authTarget = $("#auth-modal.auth-required:not(.hidden) .modal-mark .mini-mark");
+    const target = authTarget || cornerTarget;
+    intro.classList.add("docking");
+    if (authTarget) cornerTarget.classList.remove("intro-destination");
+    const parts = [$(".m-o", intro), $(".m-line", intro), $(".m-plus", intro)].map((part) => part.getBoundingClientRect());
+    const source = {
+      left: Math.min(...parts.map((rect) => rect.left)),
+      top: Math.min(...parts.map((rect) => rect.top)),
+      right: Math.max(...parts.map((rect) => rect.right)),
+      bottom: Math.max(...parts.map((rect) => rect.bottom)),
+    };
+    const origin = brand.getBoundingClientRect();
+    const destination = target.getBoundingClientRect();
+    const scale = Math.min(destination.width * .8 / (source.right - source.left), destination.height * .85 / (source.bottom - source.top));
+    const x = destination.left + destination.width * .5 - origin.left - (source.left + source.right - 2 * origin.left) * scale / 2;
+    const y = destination.top + destination.height * .5 - origin.top - (source.top + source.bottom - 2 * origin.top) * scale / 2;
+    const flight = brand.animate(
+      [{ transform: "translate(0, 0) scale(1)" }, { transform: `translate(${x}px, ${y}px) scale(${scale})` }],
+      { duration: 850, easing: "cubic-bezier(.65, 0, .2, 1)", fill: "forwards" }
+    );
+    flight.onfinish = finishIntro;
+  }, 4350);
+}
+
+playIntro();

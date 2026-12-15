@@ -107,33 +107,30 @@ def _search_year(kind, year, limit):
     return found
 
 
-def about_title(title, year=""):
-    """IMDb rating and plot from OMDb. Rating is omitted when OMDb has none."""
-    title = str(title or "").strip()
-    if not title:
-        return {"imdb": None, "plot": ""}
-    params = {"t": title, "plot": "short"}
-    year = str(year or "")[:4]
-    if year.isdigit():
-        params["y"] = year
-    try:
-        payload = _get(params)
-    except Exception:
-        payload = {"Response": "False"}
-    if str(payload.get("Response")) == "False":
-        try:
-            payload = _get({"t": title, "plot": "short"})
-        except Exception:
-            return {"imdb": None, "plot": ""}
-    if str(payload.get("Response")) == "False":
-        return {"imdb": None, "plot": ""}
+def about_imdb_id(imdb_id, kind):
+    """Fetch details for an already-verified IMDb identity, never a title guess."""
+    if not re.fullmatch(r"tt\d+", str(imdb_id or "")):
+        raise ValueError("Invalid IMDb identifier.")
+    if kind not in ("movie", "series"):
+        raise ValueError("Invalid media type.")
+    cache_key = ("about_imdb_id", imdb_id, kind)
+    cached = _CACHE.get(cache_key)
+    if cached and time.time() - cached["ts"] < _TTL:
+        return dict(cached["data"])
+    payload = _get({"i": imdb_id, "plot": "short"})
+    if not isinstance(payload, dict) or payload.get("Response") != "True":
+        raise ValueError("IMDb metadata provider could not find this title.")
+    if payload.get("imdbID") != imdb_id or payload.get("Type") != kind:
+        raise ValueError("IMDb metadata provider returned a different title.")
     rating = str(payload.get("imdbRating") or "").strip()
     if rating in ("", "N/A"):
         rating = None
+    elif not re.fullmatch(r"(?:10(?:\.0)?|[1-9](?:\.\d)?)", rating):
+        raise ValueError("IMDb metadata provider returned an invalid rating.")
     plot = str(payload.get("Plot") or "").strip()
-    if plot == "N/A":
-        plot = ""
-    return {"imdb": rating, "plot": plot[:800]}
+    result = {"imdb": rating, "plot": "" if plot == "N/A" else plot[:800]}
+    _CACHE[cache_key] = {"ts": time.time(), "data": result}
+    return dict(result)
 
 
 def detail(imdb_id):
