@@ -409,8 +409,9 @@ function saveWatchHistory() {
   }
 }
 
-function recordWatch(item, season = 1, episode = 1) {
+function recordWatch(item, season = 1, episode = 1, progress = 0) {
   if (!item?.id) return;
+  const existing = watchHistory.find((row) => row.id === item.id);
   const entry = {
     id: item.id,
     title: item.title || "",
@@ -419,8 +420,17 @@ function recordWatch(item, season = 1, episode = 1) {
     season: item.content_type === "series" ? Number(season) || 1 : 0,
     episode: item.content_type === "series" ? Number(episode) || 1 : 0,
     at: Date.now(),
+    progress: Math.max(Number(progress) || 0, existing?.progress || 0),
   };
   watchHistory = [entry, ...watchHistory.filter((row) => row.id !== entry.id)].slice(0, HISTORY_LIMIT);
+  saveWatchHistory();
+}
+
+function updateWatchProgress(id, progress) {
+  const entry = watchHistory.find((row) => row.id === id);
+  if (!entry || !(Number(progress) > 0)) return;
+  entry.progress = Math.max(entry.progress || 0, Number(progress));
+  entry.at = Date.now();
   saveWatchHistory();
 }
 
@@ -850,7 +860,8 @@ function applyCatalogHeaderUi(searching) {
 }
 
 function usesPagedBrowse() {
-  return usesPaginatedCatalog() && (state.view === "movies" || state.view === "series") && !viewSearchText();
+  // Infinite scroll everywhere: page-skip buttons removed, sentinel loads 30 at a time.
+  return false;
 }
 
 function catalogTitles(searching) {
@@ -993,9 +1004,10 @@ function renderMyListRows() {
     .map((id) => byId.get(id))
     .filter((item) => item && (item.content_type === "movie" || item.content_type === "series"))
     .slice(0, 24);
-  const watchedIds = new Set(watchHistory.map((entry) => entry.id));
+  const watchedIds = new Set(
+    watchHistory.filter((entry) => (entry.progress || 0) >= 0.8).map((entry) => entry.id));
   const previousEntries = watchHistory
-    .filter((entry) => !favorites.has(entry.id))
+    .filter((entry) => !favorites.has(entry.id) && (entry.progress || 0) >= 0.8)
     .slice(0, 24)
     .map(resolve);
   host.innerHTML = [
@@ -1962,6 +1974,9 @@ function createPlayerVideo(screen, item, server, format) {
   });
   video.addEventListener("timeupdate", () => {
     if (video.readyState >= 3) hideLoading();
+    if (!isLive && video.duration > 0 && item?.id) {
+      updateWatchProgress(item.id, video.currentTime / video.duration);
+    }
   });
   video.addEventListener("waiting", () => {
     if (video.videoWidth && video.videoHeight) setBufferingHint(video, true);
@@ -2149,8 +2164,12 @@ function renderPlayer(item, index) {
     // sandbox.php page, and the attribute also breaks its ad-free player.
     screen.append(frame);
     setPlayerFormat("EMBED");
+    // The iframe carries its own player + ads; hide Ovara's overlay controls
+    // so there is no player-in-player duplication.
+    $("#player-modal").classList.add("embed-mode");
     return;
   }
+  $("#player-modal").classList.remove("embed-mode");
   let video = createPlayerVideo(screen, item, server, format);
   if (server.directUrl) {
     const audioOnly = isRadioItem(item) || server.audioOnly === true;
@@ -2214,13 +2233,13 @@ function renderPlayer(item, index) {
         }
         const hls = new window.Hls({
           enableWorker: true,
-          lowLatencyMode: isLive,
-          liveSyncDurationCount: isLive ? 3 : undefined,
-          liveMaxLatencyDurationCount: isLive ? 8 : undefined,
-          maxLiveSyncPlaybackRate: isLive ? 1.08 : 1,
-          maxBufferLength: isLive ? 24 : 90,
-          maxMaxBufferLength: isLive ? 40 : 180,
-          backBufferLength: isLive ? 12 : 60,
+          lowLatencyMode: false,
+          liveSyncDurationCount: isLive ? 6 : undefined,
+          liveMaxLatencyDurationCount: isLive ? 24 : undefined,
+          maxLiveSyncPlaybackRate: isLive ? 1.05 : 1,
+          maxBufferLength: isLive ? 48 : 90,
+          maxMaxBufferLength: isLive ? 96 : 180,
+          backBufferLength: isLive ? 30 : 60,
           capLevelToPlayerSize: true,
         });
         const stallTimer = setTimeout(() => {

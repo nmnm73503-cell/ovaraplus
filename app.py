@@ -238,7 +238,7 @@ ALLOWED_WEB_ORIGIN_SUFFIXES = tuple(
     if suffix.strip()
 )
 CONTENT_TYPES = {"live", "movie", "series"}
-SEARCH_RESULT_LIMIT = 5
+SEARCH_RESULT_LIMIT = 60
 COUNTRY_NAMES = {**country_data.ISO_COUNTRY_NAMES}
 MOVIE_GENRE_FILTERS = (
     "Action",
@@ -4591,9 +4591,18 @@ def resolve_saved_playback_servers(saved_servers):
     return renumber_playback_servers(servers)
 
 
+def playback_server_priority(server):
+    """Direct/proxy/dash streams first; plain embeds (which carry ads) last."""
+    if not isinstance(server, dict):
+        return 2
+    if server.get("dashUrl") or server.get("proxyUrl") or server.get("directUrl"):
+        return 0
+    return 1
+
+
 def renumber_playback_servers(servers):
     numbered = []
-    for index, server in enumerate(servers or [], start=1):
+    for index, server in enumerate(sorted(servers or [], key=playback_server_priority), start=1):
         if not isinstance(server, dict):
             continue
         row = dict(server)
@@ -6908,7 +6917,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
         if not parsed_target.hostname or parsed_target.hostname.startswith(".LS"):
             raise ValueError("Provider media URL is a placeholder or invalid host.")
         command = [
-            "curl", "-k", "-L", "-sS", "--max-time", "30", "-o", "-",
+            "curl", "-k", "-L", "-sS", "--max-time", "60", "-o", "-",
             "-w", "\nOVARA_STATUS:%{http_code}\nOVARA_CT:%{content_type}\nOVARA_URL:%{url_effective}",
         ]
         for key, value in headers.items():
