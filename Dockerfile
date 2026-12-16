@@ -13,6 +13,7 @@ COPY app.py \
     app.js index.html styles.css config.js ./
 COPY catalog ./catalog
 COPY assets ./assets
+COPY android/ovara-plus.apk ./android/ovara-plus.apk
 COPY scripts/enrich_tvmaze_catalog.py ./enrich_tvmaze_catalog.py
 COPY scripts/enrich_wikidata_movies.py ./enrich_wikidata_movies.py
 
