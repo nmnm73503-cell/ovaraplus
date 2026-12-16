@@ -180,3 +180,15 @@ The "container is killed every 20 minutes" mystery is solved, and it was never a
 The box is 1 vCPU with `bitcoind` at 46% CPU and 54% RAM, so deploys are slow, but nothing is killing the app.
 
 Verified in production: `docker stop` now returns exit 0 (was 137), and the container has held 22+ minutes with `RestartCount=0` and health 200 — previously it never survived that long. Deployed as `release-20261216-sigterm`.
+
+## Bootstrap latency, live replenishment, and the APK 404
+
+`/api/bootstrap` took 6–8s. The VPS was not the cause: the handler ran four COUNT queries per request, two of them `EXISTS (SELECT 1 FROM json_each(content.servers_json))` scans plus a correlated `wikidata_movie_metadata` lookup, and a `GROUP BY content_type` over 158k rows. Measured individually: group-by 2.2s, movie count 2.88s, series 2.78s, radio 0.86s, live 0.41s — about 7s, matching the TTFB.
+
+Counts are now cached for 120s behind a lock, persisted to `sync_state` so a cold start is still cheap, and refreshed off the request path. The redundant group-by is gone. Bootstrap is 0.16s steady, down from 6–8s.
+
+The live catalog could only shrink: `prune_dead_live_channels` disabled 3,551 dead channels and nothing re-imported. `run_live_catalog_sync` now re-runs the IPTV import on a 6h cadence behind `LIVE_SYNC_LOCK`, recording to `sync_state`. First run imported 5,421 channels and repaired 1,144; enabled live went 73,698 → 79,166 and the visible live count 9,869 → 15,287.
+
+The APK was 404 through nginx the whole time — the `$uri` allowlist never included `download/`, so only the direct upstream port served it. Added `download/[A-Za-z0-9._-]+[.](?:apk|idsig)$` and synced the live config back into `deploy/nginx/ovaraplus.conf`, which had drifted. Also raised the accept backlog from 5 to 128 and added `proxy_next_upstream error timeout http_502 http_503` so a restart retries instead of surfacing a 502.
+
+Deployed as `release-20261216-livesync`. Suite 117/117.
