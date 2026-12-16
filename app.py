@@ -66,6 +66,7 @@ DEFAULT_USER_AGENT = (
 SESSIONS = {}
 VOD_METADATA_SYNC_LOCK = threading.Lock()
 VOD_CATALOG_SYNC_LOCK = threading.Lock()
+LIVE_SYNC_LOCK = threading.Lock()
 MEDIA_SOURCES = {}
 ARTWORK_CACHE = DATA_DIR / ".cache" / "artwork"
 ARTWORK_CACHE.mkdir(parents=True, exist_ok=True)
@@ -182,6 +183,8 @@ VOD_CATALOG_REFRESH_MINUTES = int(os.environ.get("OVARA_VOD_CATALOG_REFRESH_MINU
 VOD_PAGINATION_THRESHOLD = int(os.environ.get("OVARA_VOD_PAGINATION_THRESHOLD", "500"))
 TRANSCODE_QUALITY_HEIGHTS = (1080, 720, 480, 360)
 AUTO_SYNC_ON_DEPLOY = os.environ.get("OVARA_AUTO_SYNC_ON_DEPLOY", "1").strip() != "0"
+LIVE_SYNC_ON_START = os.environ.get("OVARA_LIVE_SYNC_ON_START", "1").strip() != "0"
+LIVE_SYNC_REFRESH_MINUTES = int(os.environ.get("OVARA_LIVE_SYNC_REFRESH_MINUTES", "360"))
 DEMO_MODE = os.environ.get("OVARA_DEMO_MODE", "1").strip() != "0"
 DEPLOY_MANIFEST_PATH = os.environ.get("OVARA_DEPLOY_MANIFEST_PATH", "catalog/deploy-manifest.json").strip()
 DEPLOY_SYNC_SECRET = os.environ.get("OVARA_DEPLOY_SYNC_SECRET", "").strip()
@@ -3791,6 +3794,56 @@ def start_deploy_catalog_sync_background():
         print("[deploy-sync] started in background (IPTV-org + deploy manifest).", flush=True)
 
 
+def run_live_catalog_sync():
+    """Re-import the IPTV playlists so pruning is matched by replenishment."""
+    if not LIVE_SYNC_LOCK.acquire(blocking=False):
+        return {"skipped": True}
+    try:
+        with connect_db() as db:
+            admin_id = system_admin_id(db)
+            sync_state_set(db, "live_sync_running", "1")
+            sync_state_set(db, "live_sync_started_at", now_iso())
+            db.commit()
+        try:
+            with connect_db() as db:
+                result = sync_iptv_org_into_db(db, admin_id)
+                db.commit()
+            with connect_db() as db:
+                sync_state_set(db, "live_sync_last_at", now_iso())
+                sync_state_set(db, "live_sync_last_summary", json.dumps(result))
+                sync_state_set(db, "live_sync_last_error", "")
+                db.commit()
+            print("[live-sync] done:", json.dumps(result), flush=True)
+            return result
+        except Exception as error:
+            with connect_db() as db:
+                sync_state_set(db, "live_sync_last_error", str(error))
+                db.commit()
+            print("[live-sync] failed:", error, flush=True)
+            return {"error": str(error)}
+        finally:
+            with connect_db() as db:
+                sync_state_set(db, "live_sync_running", "0")
+                db.commit()
+    finally:
+        LIVE_SYNC_LOCK.release()
+
+
+def live_catalog_refresh_forever():
+    run_live_catalog_sync()
+    interval = max(30, LIVE_SYNC_REFRESH_MINUTES) * 60
+    while True:
+        time.sleep(interval)
+        run_live_catalog_sync()
+
+
+def start_live_catalog_sync_background():
+    if not LIVE_SYNC_ON_START:
+        return
+    threading.Thread(target=live_catalog_refresh_forever, name="live-catalog-sync", daemon=True).start()
+    print("[live-sync] scheduled refresh enabled.", flush=True)
+
+
 def authorize_deploy_hook(handler):
     if not DEPLOY_SYNC_SECRET:
         return False
@@ -6620,6 +6673,7 @@ if __name__ == "__main__":
             daemon=True,
         ).start()
     start_deploy_catalog_sync_background()
+    start_live_catalog_sync_background()
     start_moviebox_sync_background()
     start_radio_browser_sync_background()
     start_vod_bulk_sync_background()
