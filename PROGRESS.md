@@ -170,3 +170,11 @@ The host supervisor `/tmp/sup.sh` was silently useless: its liveness check grepp
 The Studio panel was reported missing because the selector used for the check (`.studio-panel, #studio, .admin-studio, [data-panel="studio"]`) does not exist. The real markup is `#view-admin` > `.studio-hero` + `.catalog-metrics` + `.studio-grid` > `.studio-card`. Re-verified at 1440×900: two cards, two-column grid (`429px 277px`), no horizontal overflow, metrics and admin tabs present.
 
 Production after the restore pass: 51,657 movies / 26,666 series visible, 9,869 live TV, 63,829 radio. Harvest still running.
+
+## 2026-12-16 Container kill root cause: PID 1 signal handling
+
+The "container is killed every 20 minutes" mystery is solved, and it was never an external killer. `CMD ["python3", "app.py"]` makes the server PID 1 in its namespace, and PID 1 ignores signals that have no handler. Docker sent SIGTERM, nothing caught it, the 10s grace period expired, and docker SIGKILLed the process — exit 137, `hasBeenManuallyStopped=true`, no OOM, no cron, no watchdog. Every "kill" was just the previous deploy's stop.
+
+`app.py` now installs SIGTERM/SIGINT handlers that call `server.shutdown()` on a thread, so in-flight requests drain and the process exits 0. `docker-compose.yml` gained `stop_grace_period: 30s`. `tests/test_signal_shutdown.py` boots the real server, sends SIGTERM and asserts exit 0; it fails with `-15` when the handlers are removed. Suite green at 109/109.
+
+The box is 1 vCPU with `bitcoind` at 46% CPU and 54% RAM, so deploys are slow, but nothing is killing the app.

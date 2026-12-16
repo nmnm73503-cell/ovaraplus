@@ -12,6 +12,7 @@ import subprocess
 import threading
 import base64
 import select
+import signal
 import tempfile
 import sys
 import time
@@ -6566,4 +6567,15 @@ if __name__ == "__main__":
     print(f"Ovara+ prototype listening on {host}:{port}")
     print(f"Open on this network at http://{display_host}:{port}")
     print("Demo mode only. Do not expose this prototype to the internet.")
-    ThreadingHTTPServer((host, port), OvaraHandler).serve_forever()
+    server = ThreadingHTTPServer((host, port), OvaraHandler)
+
+    # PID 1 in a container ignores SIGTERM with the default disposition, so
+    # docker waits out the grace period and SIGKILLs us (exit 137). Handling it
+    # lets in-flight requests finish and the process exit 0.
+    def _shutdown(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    server.serve_forever()
+    server.server_close()

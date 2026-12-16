@@ -3,6 +3,7 @@ services:
     build: .
     env_file:
       - .env
+    stop_grace_period: 30s
     ports:
       - "127.0.0.1:${OVARA_PORT:-8768}:${OVARA_PORT:-8768}"
     environment:
