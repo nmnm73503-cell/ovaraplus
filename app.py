@@ -4610,6 +4610,22 @@ def media_segment_path(token, target):
     return "/api/media/" + token + "/segment/" + encoded + extension
 
 
+def carry_playlist_token(base_url, resolved):
+    """Re-attach the master playlist's ?token= to child playlists and segments.
+
+    vidsrc.sh pool hosts 401 on any /plp/ or /staticp/ URL without the JWT that
+    the master playlist carried, and urljoin drops the query when resolving
+    relative paths.
+    """
+    if "token=" not in base_url or "token=" in resolved:
+        return resolved
+    token = base_url.split("token=", 1)[1].split("&", 1)[0]
+    if not token:
+        return resolved
+    separator = "&" if "?" in resolved else "?"
+    return resolved + separator + "token=" + token
+
+
 def strip_jpeg_prepended_bytes(target, body):
     """Strip the provider's cover-photo prefix from disguised TS segments.
 
@@ -4619,7 +4635,7 @@ def strip_jpeg_prepended_bytes(target, body):
     """
     if b"\x47" not in body[:4096]:
         return body
-    match = re.search(r"/staticp/([0-9a-f]{32})/[0-9a-z]+/[0-9a-z]+-([0-9a-f]+)\.", str(target))
+    match = re.search(r"/staticp/([0-9a-f]{32})/[0-9a-z]+/[A-Za-z0-9_]+-([0-9a-f]+)\.", str(target))
     if not match:
         return body
     code, hex_length = match.group(1), match.group(2)
@@ -6944,7 +6960,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 if 'URI="' in stripped:
                     prefix, uri_rest = stripped.split('URI="', 1)
                     uri, suffix = uri_rest.split('"', 1)
-                    resolved = urljoin(base_url, uri)
+                    resolved = carry_playlist_token(base_url, urljoin(base_url, uri))
                     is_playlist = resolved.lower().split("?", 1)[0].endswith(".m3u8")
                     mode = "playlist-target" if is_playlist else "segment"
                     if mode == "playlist-target":
@@ -6956,7 +6972,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 else:
                     lines.append(line)
             else:
-                resolved = urljoin(base_url, stripped)
+                resolved = carry_playlist_token(base_url, urljoin(base_url, stripped))
                 if resolved.lower().split("?", 1)[0].endswith((".m3u8", ".m3u")):
                     encoded = base64.urlsafe_b64encode(resolved.encode("utf-8")).decode("ascii").rstrip("=")
                     media_url = "/api/media/" + token + "/nested?url=" + quote(encoded, safe="")
