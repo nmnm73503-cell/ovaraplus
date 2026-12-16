@@ -4,7 +4,9 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/bash /opt/ovara/scripts/backup.sh --verify
+User=root
+ExecStart=/usr/bin/bash "/home/mohamad443/Videos/Ovara +/scripts/backup.sh" --verify
+ExecStart=/usr/bin/bash "/home/mohamad443/Videos/Ovara +/scripts/backup-personal.sh"
 TimeoutStartSec=3600
 Nice=10
 IOSchedulingClass=idle

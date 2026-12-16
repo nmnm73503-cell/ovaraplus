@@ -77,10 +77,10 @@
         <img class="mini-mark" src="/assets/ovara-plus-mark.svg?v=20261214plus" alt="">
       </a>
       <nav class="primary-nav" aria-label="Main navigation">
-        <button class="nav-item active" data-view="live"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="3"></rect><path d="m10 10 5 2-5 2z"></path></svg></span><span data-i18n="live">Live TV</span><b class="nav-count" id="live-count">0</b></button>
-        <button class="nav-item" data-view="radio"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 10a10 10 0 0 1 14 0M8 13a6 6 0 0 1 8 0m-5 3a2 2 0 0 1 2 0"></path><circle cx="12" cy="19" r="1"></circle></svg></span><span data-i18n="radio">Radio</span><b class="nav-count" id="radio-count">0</b></button>
-        <button class="nav-item" data-view="movies"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M7 4v4m5-4v4m5-4v4M7 16v4m5-4v4m5-4v4"></path></svg></span><span data-i18n="movies">Movies</span><b class="nav-count" id="movie-count">0</b></button>
-        <button class="nav-item" data-view="series"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="3"></rect><path d="M9 8h6m-6 4h6m-6 4h3"></path></svg></span><span data-i18n="series">Series</span><b class="nav-count" id="series-count">0</b></button>
+        <button class="nav-item active" data-view="live"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="12.5" rx="3.2"></rect><path d="M8.2 3.6 12 7l3.8-3.4"></path><path d="M10.4 11.2v4.2l3.6-2.1z" fill="currentColor" stroke="none"></path><path d="M17.6 11.4h1.6m-1.6 3h1.6"></path></svg></span><span data-i18n="live">Live TV</span><b class="nav-count" id="live-count">0</b></button>
+        <button class="nav-item" data-view="radio"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3.2a8.8 8.8 0 0 0-8.8 8.8"></path><path d="M12 6.9a5.1 5.1 0 0 0-5.1 5.1"></path><path d="M12 10.6a1.4 1.4 0 0 0-1.4 1.4"></path><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"></circle><path d="M12 3.2a8.8 8.8 0 0 1 8.8 8.8"></path><path d="M12 6.9a5.1 5.1 0 0 1 5.1 5.1"></path><path d="M12 12v8.8"></path></svg></span><span data-i18n="radio">Radio</span><b class="nav-count" id="radio-count">0</b></button>
+        <button class="nav-item" data-view="movies"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.6" y="5.4" width="18.8" height="13.2" rx="3.4"></rect><path d="M7.4 5.4v3.1m4.6-3.1v3.1m4.6-3.1v3.1M7.4 15.5v3.1m4.6-3.1v3.1m4.6-3.1v3.1"></path><circle cx="12" cy="12" r="2.1"></circle><circle cx="12" cy="12" r=".7" fill="currentColor" stroke="none"></circle></svg></span><span data-i18n="movies">Movies</span><b class="nav-count" id="movie-count">0</b></button>
+        <button class="nav-item" data-view="series"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3.4" y="4.6" width="17.2" height="14.8" rx="3.2"></rect><path d="M8 4.6v14.8"></path><path d="M11.4 9.2h6m-6 3.4h6m-6 3.4h3.4"></path><circle cx="5.7" cy="8" r=".8" fill="currentColor" stroke="none"></circle><circle cx="5.7" cy="12" r=".8" fill="currentColor" stroke="none"></circle><circle cx="5.7" cy="16" r=".8" fill="currentColor" stroke="none"></circle></svg></span><span data-i18n="series">Series</span><b class="nav-count" id="series-count">0</b></button>
         <button class="nav-item" data-view="my-list"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 8.5c0 4.5-8 10-8 10s-8-5.5-8-10a4 4 0 0 1 8-1 4 4 0 0 1 8 1Z"></path></svg></span><span data-i18n="list">My List</span></button>
         <button class="nav-item" data-view="plan"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg></span><span data-i18n="plan">Account</span></button>
         <button class="nav-item admin-only hidden" data-view="admin"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V8l8-5 8 5v12h-5v-6H9v6z"></path></svg></span>Studio</button>
@@ -179,14 +179,45 @@
       </section>
 
       <section class="view page-view" id="view-admin">
-        <div class="page-heading admin-heading"><div><div class="eyebrow muted-eyebrow">OVARA+ STUDIO</div><h1>Control room<span class="title-plus">+</span></h1><p>Manage stream links and keep an eye on subscriber status.</p></div></div>
+        <div class="studio-hero">
+          <div class="studio-hero-copy">
+            <div class="eyebrow muted-eyebrow">OVARA+ STUDIO</div>
+            <h1>Control room<span class="title-plus">+</span></h1>
+            <p>Publish streams, watch the catalog grow, and keep subscribers in view.</p>
+          </div>
+          <div class="studio-hero-badge"><span class="studio-pulse"></span>Live control</div>
+        </div>
+
         <div class="catalog-metrics" id="admin-catalog-metrics"></div>
-        <div class="admin-toolbar"><div class="fgcode-status" id="fgcode-status">Catalog provider: checking…</div><div class="admin-actions"><button class="small-button" id="new-content">+ Add title</button><button class="small-button" id="import-manifest">Import manifest</button><button class="small-button" id="moviebox-sync">Sync MovieBox</button><button class="small-button" id="vod-catalog-sync">Sync live catalog</button><button class="small-button" id="vod-metadata-sync">Classify Movies &amp; Series</button><button class="small-button" id="radio-sync">Sync Radio</button><button class="small-button" id="fgcode-sync">Sync live TV</button></div><p class="fgcode-status" id="vod-catalog-status" aria-live="polite"></p><p class="fgcode-status" id="vod-metadata-status" aria-live="polite"></p></div>
+
+        <div class="studio-grid">
+          <section class="studio-card studio-card-wide">
+            <header class="studio-card-head"><h2>Catalog sync</h2><span>Pull fresh titles and channels</span></header>
+            <div class="studio-actions">
+              <button class="studio-action" id="vod-catalog-sync"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0 4-4m-4 4-4-4"></path><path d="M4 17.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1.5"></path></svg></span><span><b>Sync live catalog</b><small>Movies and series from Cinemeta</small></span></button>
+              <button class="studio-action" id="fgcode-sync"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="12.5" rx="3.2"></rect><path d="M8.2 3.6 12 7l3.8-3.4"></path></svg></span><span><b>Sync live TV</b><small>Refresh IPTV playlists</small></span></button>
+              <button class="studio-action" id="radio-sync"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><path d="M12 3.2a8.8 8.8 0 0 0-8.8 8.8"></path><path d="M12 6.9a5.1 5.1 0 0 0-5.1 5.1"></path><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"></circle><path d="M12 12v8.8"></path></svg></span><span><b>Sync radio</b><small>Refresh station list</small></span></button>
+              <button class="studio-action" id="vod-metadata-sync"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"></path></svg></span><span><b>Classify titles</b><small>Sort movies and series</small></span></button>
+              <button class="studio-action" id="moviebox-sync"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"></rect><path d="m10 9.5 5 2.5-5 2.5z"></path></svg></span><span><b>Sync MovieBox</b><small>Wrapper VOD source</small></span></button>
+              <button class="studio-action" id="import-manifest"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><path d="M12 20V9m0 0 4 4m-4-4-4 4"></path><path d="M4 6.5V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v1.5"></path></svg></span><span><b>Import manifest</b><small>Bulk add from JSON</small></span></button>
+              <button class="studio-action studio-action-accent" id="new-content"><span class="studio-action-icon"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"></path></svg></span><span><b>Add title</b><small>Create a new entry</small></span></button>
+            </div>
+            <div class="studio-status">
+              <p class="fgcode-status" id="fgcode-status">Catalog provider: checking…</p>
+              <p class="fgcode-status" id="vod-catalog-status" aria-live="polite"></p>
+              <p class="fgcode-status" id="vod-metadata-status" aria-live="polite"></p>
+            </div>
+          </section>
+
+          <section class="studio-card">
+            <header class="studio-card-head"><h2>Recent changes</h2><span>Last 25 edits</span></header>
+            <div class="audit-list" id="audit-list"></div>
+          </section>
+        </div>
+
         <div class="admin-tabs"><button class="admin-tab active" data-admin-tab="links">Content &amp; links</button><button class="admin-tab" data-admin-tab="subscribers">Subscribers</button></div>
         <div class="admin-panel" id="admin-links"><div class="admin-list-toolbar"><input id="admin-content-search" type="search" placeholder="Filter titles, countries, types" aria-label="Filter catalog entries"><span id="admin-content-count"></span></div><div class="admin-list" id="admin-list"></div></div>
         <div class="admin-panel hidden" id="admin-subscribers"><div class="table-wrap" id="subscriber-table"></div></div>
-        <section class="audit-section"><div class="audit-heading"><h2>Recent changes</h2><span>Last 25 edits</span></div><div class="audit-list" id="audit-list"></div></section>
-        <div class="admin-notice">Demo data only. Do not expose this prototype to the public internet.</div>
       </section>
     </main>
   </div>

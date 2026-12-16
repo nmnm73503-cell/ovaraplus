@@ -29,28 +29,13 @@ DEFAULT_IPTV_GITHUB_PLAYLISTS = (
 
 _FREE_TV_BASE = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists"
 FREE_TV_COUNTRY_PLAYLIST_IDS = (
-    "germany",
-    "france",
-    "spain",
-    "italy",
-    "brazil",
-    "india",
-    "egypt",
-    "canada",
-    "australia",
-    "turkey",
-    "mexico",
-    "argentina",
-    "netherlands",
-    "poland",
-    "japan",
-    "korea",
-    "china",
-    "russia",
-    "ukraine",
-    "greece",
-    "hungary",
-    "unitedkingdom",
+    "albania", "argentina", "armenia", "austria", "azerbaijan", "belarus", "belgium", "bulgaria", "chile", "croatia",
+    "cyprus", "denmark", "estonia", "finland", "georgia", "iceland", "indonesia", "iran", "iraq", "ireland",
+    "israel", "kazakhstan", "kenya", "latvia", "lebanon", "lithuania", "luxembourg", "malta", "norway", "portugal",
+    "qatar", "romania", "serbia", "slovakia", "slovenia", "sweden", "switzerland", "ukraine", "venezuela", "paraguay",
+    "peru", "egypt", "france", "germany", "greece", "hungary", "india", "italy", "japan", "korea",
+    "mexico", "netherlands", "poland", "russia", "spain", "turkey", "canada", "australia", "brazil", "china",
+    "usa", "uk", "switzerland", "montenegro", "moldova", "mongolia", "taiwan", "chad", "somalia", "trinidad",
 )
 
 # Pluto TV country playlists. Stream URLs carry a dead `jwt=******` placeholder and are
@@ -76,9 +61,24 @@ DEFAULT_IPTV_COMMUNITY_PLAYLISTS = (
 
 # iptv-org per-country stream files (raw repo, higher yield than the aggregated index).
 IPTV_ORG_STREAM_COUNTRIES = (
-    "it", "es", "mx", "ar", "tr", "pl", "nl", "ru", "cn", "co", "pe", "cl", "ro", "id",
-    "ua", "vn", "ca", "pk", "ve", "kr", "th", "gr", "il", "pt", "ng", "be", "au", "at",
-    "ch", "fi", "ir", "jp", "za", "dk", "no", "se", "ie", "ph", "my",
+    "us", "uk", "ca", "au", "de", "fr", "it", "es", "br", "mx",
+    "in", "jp", "kr", "cn", "ru", "tr", "pl", "nl", "se", "no",
+    "dk", "fi", "pt", "gr", "ro", "cz", "hu", "at", "ch", "be",
+    "ie", "za", "ng", "ke", "eg", "ma", "ae", "sa", "il", "ar",
+    "cl", "co", "pe", "id", "ph", "th", "vn", "my", "pk", "bd",
+    "ua", "rs", "bg", "hr", "si", "sk", "lt", "lv", "ee", "ir",
+    "iq", "jo", "lb", "kw", "qa", "om", "bh", "ye", "sy", "tn",
+    "dz", "ly", "sd", "et", "gh", "sn", "ci", "cm", "ug", "tz",
+    "zw", "mz", "ao", "rw", "so", "af", "np", "lk", "mm", "kh",
+    "la", "mn", "kz", "uz", "az", "am", "ge", "by", "md", "al",
+    "ba", "mk", "me", "xk", "mt", "is", "cy", "lu", "do", "gt",
+    "hn", "sv", "ni", "cr", "pa", "cu", "bo", "py", "uy", "ve",
+    "ec", "ht", "jm", "tt", "bs", "bb", "nz", "pg", "tw", "hk",
+    "sg", "ps", "cd", "cg", "td", "ne", "ml", "bf", "bj", "tg",
+    "gn", "sl", "gm", "mr", "er", "bi", "cv", "na", "mw", "mv",
+    "bn", "gu", "pr", "aw", "cw", "sx", "bz", "lc", "vc", "ag",
+    "kn", "fo", "ad", "mc", "sm", "va", "gf", "gp", "mq", "nc",
+    "ws",
 )
 
 IPTV_ORG_CATEGORY_SLUGS = (

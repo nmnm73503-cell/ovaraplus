@@ -1734,17 +1734,34 @@ def _fetch_playlist_text(url, timeout=90):
         raise ValueError("Playlist is not valid UTF-8: " + url) from error
 
 
+IPTV_FETCH_WORKERS = 8
+
+
+def _fetch_playlist_with_retry(url, attempts=3):
+    """iptv-org rate-limits bursts with 429, so back off and try again."""
+    last = None
+    for attempt in range(attempts):
+        try:
+            return _fetch_playlist_text(url)
+        except ValueError as error:
+            last = error
+            if "429" not in str(error) and "Too Many" not in str(error):
+                break
+            time.sleep(1.5 * (attempt + 1))
+    raise last
+
+
 def iptv_org_catalog():
     merged = []
     seen_ids = set()
     parse_skipped = 0
     sources = 0
-    for url in catalog_sources.iptv_playlist_urls():
-        try:
-            playlist_text = _fetch_playlist_text(url)
-        except ValueError as error:
-            print(f"[iptv-sync] skip {url}: {error}", flush=True)
-            continue
+    urls = catalog_sources.iptv_playlist_urls()
+    # Fetching ~300 playlists one at a time takes many minutes; the sources are
+    # independent hosts, so pull them in parallel and merge in a stable order.
+    with ThreadPoolExecutor(max_workers=IPTV_FETCH_WORKERS) as pool:
+        fetched = list(pool.map(lambda url: _fetch_playlist_with_retry(url), urls))
+    for url, playlist_text in zip(urls, fetched):
         if not playlist_text.lstrip("\ufeff \r\n").startswith("#EXTM3U"):
             print(f"[iptv-sync] skip {url}: not an M3U playlist", flush=True)
             continue
@@ -2389,6 +2406,8 @@ AND (
         AND id GLOB 'vod-tvmaze-[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
     OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
         AND id GLOB 'vod-imdb-tt[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
+    OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
+        AND metadata_status = 'verified' AND id GLOB 'vod-archive-*')
 )
 """
 
@@ -2409,6 +2428,8 @@ IMDB_IDENTIFIED_VOD_SQL = """
         ))
     OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
         AND id GLOB 'vod-imdb-tt[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
+    OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
+        AND metadata_status = 'verified' AND id GLOB 'vod-archive-*')
 )
 """
 
@@ -2441,7 +2462,7 @@ def verified_vod_shelf(db, content_type, page_size, page, genre=""):
     cursor = db.execute(
         f"""SELECT * FROM content WHERE enabled = 1 AND content_type = ?
             AND ({VERIFIED_VOD_METADATA_SQL}) AND ({PLAYABLE_VOD_SOURCE_SQL})
-            AND ({IMDB_IDENTIFIED_VOD_SQL}) AND release_year >= 2000
+            AND ({IMDB_IDENTIFIED_VOD_SQL}) AND release_year >= 1900
             ORDER BY COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id""",
         (content_type,),
     )
@@ -6370,6 +6391,19 @@ class OvaraHandler(BaseHTTPRequestHandler):
             target = ROOT / "index.html"
         elif path in ("/index.html", "/app.js", "/config.js", "/styles.css"):
             target = ROOT / path.lstrip("/")
+        elif path == "/download/ovara-plus.apk":
+            target = ROOT / "android" / "ovara-plus.apk"
+            if not target.is_file():
+                return self.send_json(404, {"error": "APK not built yet."})
+            body = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", 'attachment; filename="ovara-plus.apk"')
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         elif path.startswith("/assets/"):
             assets_root = (ROOT / "assets").resolve()
             target = (ROOT / path.lstrip("/")).resolve()

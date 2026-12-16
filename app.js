@@ -403,9 +403,10 @@ async function request(path, options = {}) {
   return data;
 }
 
-function showToast(message) {
+function showToast(message, tone = "info") {
   const toast = $("#toast");
   toast.textContent = message;
+  toast.dataset.tone = tone;
   toast.classList.add("visible");
   clearTimeout(showToast.timeout);
   showToast.timeout = setTimeout(() => toast.classList.remove("visible"), 3200);
@@ -2382,8 +2383,10 @@ async function loadAdminLinks() {
   }
   $("#admin-content-count").textContent = `${total} matches${total > visibleItems.length ? " · showing first 50" : ""}`;
   $("#admin-list").innerHTML = visibleItems.length ? visibleItems.map((item) => `
-    <div class="admin-item"><div class="admin-item-title">${escapeHTML(displayTitle(item.title))}<small>${escapeHTML(item.country || "Country not provided")}</small></div>
-      <div class="admin-item-status"><strong>${escapeHTML({ live: "Live channel", movie: "Movie", series: "Series" }[item.content_type] || "Title")}</strong>${item.enabled ? "Published" : "Hidden"} · ${item.servers.length} server${item.servers.length === 1 ? "" : "s"}</div>
+    <div class="admin-item" data-type="${escapeHTML(item.content_type)}">
+      <span class="admin-item-dot" aria-hidden="true"></span>
+      <div class="admin-item-title">${escapeHTML(displayTitle(item.title))}<small>${escapeHTML(item.country || "Country not provided")}</small></div>
+      <div class="admin-item-status"><strong>${escapeHTML({ live: "Live channel", movie: "Movie", series: "Series" }[item.content_type] || "Title")}</strong><span class="admin-pill ${item.enabled ? "is-live" : "is-hidden"}">${item.enabled ? "Published" : "Hidden"}</span> ${item.servers.length} server${item.servers.length === 1 ? "" : "s"}</div>
       <div class="admin-server-summary">${item.servers.length ? item.servers.map((server) => `<b>${escapeHTML(server.name)}</b>`).join(" · ") : "No stream links"}</div>
       <button class="small-button" data-edit-content="${escapeHTML(item.id)}">Manage</button></div>`).join("")
     : '<div class="table-empty">No catalog entries match that filter.</div>';
@@ -2495,11 +2498,18 @@ async function importManifest(event) {
   }
 }
 
+function setActionLabel(button, text) {
+  const label = button.querySelector("b");
+  if (label) label.textContent = text;
+  else button.textContent = text;
+}
+
 async function syncMoviebox() {
   const button = $("#moviebox-sync");
   if (!button) return;
   button.disabled = true;
-  button.textContent = "Syncing…";
+  button.classList.add("is-busy");
+  setActionLabel(button, "Syncing…");
   try {
     const result = await request("/api/admin/catalog/moviebox-sync", { method: "POST", body: "{}" });
     await loadBootstrap();
@@ -2511,7 +2521,8 @@ async function syncMoviebox() {
     showToast(error.message);
   } finally {
     button.disabled = false;
-    button.textContent = "Sync MovieBox";
+    button.classList.remove("is-busy");
+    setActionLabel(button, "Sync MovieBox");
   }
 }
 
@@ -2519,7 +2530,8 @@ async function syncVodCatalog() {
   const button = $("#vod-catalog-sync");
   if (!button) return;
   button.disabled = true;
-  button.textContent = "Syncing…";
+  button.classList.add("is-busy");
+  setActionLabel(button, "Syncing…");
   try {
     await request("/api/admin/catalog/vod-catalog-sync", { method: "POST", body: "{}" });
     showToast("Live catalog sync started. Trending and new-release rows refresh as it runs.");
@@ -2528,7 +2540,8 @@ async function syncVodCatalog() {
     showToast(error.message);
   } finally {
     button.disabled = false;
-    button.textContent = "Sync live catalog";
+    button.classList.remove("is-busy");
+    setActionLabel(button, "Sync live catalog");
   }
 }
 
@@ -2567,7 +2580,8 @@ async function syncVodMetadata() {
   const button = $("#vod-metadata-sync");
   if (!button) return;
   button.disabled = true;
-  button.textContent = "Starting…";
+  button.classList.add("is-busy");
+  setActionLabel(button, "Starting…");
   try {
     await request("/api/admin/catalog/metadata-sync", { method: "POST", body: "{}" });
     showToast("Wikidata and TVmaze metadata refresh started.");
@@ -2576,7 +2590,8 @@ async function syncVodMetadata() {
     showToast(error.message);
   } finally {
     button.disabled = false;
-    button.textContent = "Classify Movies & Series";
+    button.classList.remove("is-busy");
+    setActionLabel(button, "Classify titles");
   }
 }
 
@@ -2584,7 +2599,8 @@ async function syncRadio() {
   const button = $("#radio-sync");
   if (!button) return;
   button.disabled = true;
-  button.textContent = "Syncing…";
+  button.classList.add("is-busy");
+  setActionLabel(button, "Syncing…");
   try {
     await request("/api/admin/catalog/radio-sync", { method: "POST", body: "{}" });
     showToast("Radio sync started — counts update when import finishes (check server logs).");
@@ -2597,14 +2613,16 @@ async function syncRadio() {
     showToast(error.message);
   } finally {
     button.disabled = false;
-    button.textContent = "Sync Radio";
+    button.classList.remove("is-busy");
+    setActionLabel(button, "Sync Radio");
   }
 }
 
 async function syncFgcode() {
   const button = $("#fgcode-sync");
   button.disabled = true;
-  button.textContent = "Syncing…";
+  button.classList.add("is-busy");
+  setActionLabel(button, "Syncing…");
   try {
     const result = await request("/api/admin/catalog/sync", { method: "POST", body: "{}" });
     await loadBootstrap();
@@ -2616,7 +2634,8 @@ async function syncFgcode() {
     showToast(error.message);
   } finally {
     button.disabled = false;
-    button.textContent = "Sync live TV";
+    button.classList.remove("is-busy");
+    setActionLabel(button, "Sync live TV");
   }
 }
 
@@ -3100,7 +3119,7 @@ $("#continue-to-web")?.addEventListener("click", () => {
 });
 $$("[data-apk]").forEach((link) => {
   const status = $("[data-apk-status]", link);
-  if (/^https:\/\//i.test(APK_DOWNLOAD_URL)) {
+  if (/^(?:https:\/\/|\/)/i.test(APK_DOWNLOAD_URL)) {
     link.href = APK_DOWNLOAD_URL;
     link.removeAttribute("aria-disabled");
     link.setAttribute("download", "");
@@ -3127,8 +3146,8 @@ function playIntro() {
     $$(".intro-destination").forEach((target) => target.classList.remove("intro-destination"));
     intro.classList.add("hidden");
   };
-  window.setTimeout(finishIntro, 6300);
-  window.setTimeout(() => intro.classList.add("retracting"), 3200);
+  window.setTimeout(finishIntro, 6700);
+  window.setTimeout(() => intro.classList.add("retracting"), 3600);
   window.setTimeout(() => {
     const authTarget = $("#auth-modal.auth-required:not(.hidden) .modal-mark .mini-mark");
     const target = authTarget || cornerTarget;
@@ -3151,7 +3170,7 @@ function playIntro() {
       { duration: 850, easing: "cubic-bezier(.65, 0, .2, 1)", fill: "forwards" }
     );
     flight.onfinish = finishIntro;
-  }, 4350);
+  }, 4750);
 }
 
 playIntro();

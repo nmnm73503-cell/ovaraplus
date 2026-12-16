@@ -15,16 +15,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 CINEMETA = os.environ.get("OVARA_CINEMETA_BASE", "https://v3-cinemeta.strem.io").strip().rstrip("/")
 YTS = os.environ.get("OVARA_YTS_BASE", "https://movies-api.accel.li").strip().rstrip("/")
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 TIMEOUT = int(os.environ.get("OVARA_VOD_CATALOG_TIMEOUT", "25"))
 PAGE_DELAY = float(os.environ.get("OVARA_VOD_CATALOG_DELAY", "0.12"))
-MAX_PAGES = int(os.environ.get("OVARA_VOD_CATALOG_MAX_PAGES", "20"))
-GENRE_PAGES = int(os.environ.get("OVARA_VOD_CATALOG_GENRE_PAGES", "3"))
-YEAR_PAGES = int(os.environ.get("OVARA_VOD_CATALOG_YEAR_PAGES", "5"))
-COLLECT_LIMIT = int(os.environ.get("OVARA_VOD_CATALOG_LIMIT", "4000"))
+MAX_PAGES = int(os.environ.get("OVARA_VOD_CATALOG_MAX_PAGES", "600"))
+GENRE_PAGES = int(os.environ.get("OVARA_VOD_CATALOG_GENRE_PAGES", "1"))
+YEAR_PAGES = int(os.environ.get("OVARA_VOD_CATALOG_YEAR_PAGES", "900"))
+COLLECT_LIMIT = int(os.environ.get("OVARA_VOD_CATALOG_LIMIT", "90000"))
+# Cinemeta serves 50 records per page and accepts an arbitrary `skip` offset.
+PAGE_SIZE = 50
+# Pages are fetched in concurrent windows; the API tolerates this fine and it
+# turns a 10 minute walk into a ~1 minute one.
+PAGE_WORKERS = int(os.environ.get("OVARA_VOD_CATALOG_WORKERS", "8"))
+YEAR_FLOOR = int(os.environ.get("OVARA_VOD_CATALOG_YEAR_FLOOR", "1900"))
 YTS_ENABLED = os.environ.get("OVARA_YTS_ENABLED", "1").strip() not in ("0", "false", "off")
 
 DEFAULT_EMBED_HOSTS = ("vidsrc.to", "vidfast.vc", "www.2embed.cc", "vidlink.pro")
@@ -202,68 +209,117 @@ def _catalog(kind, catalog, genre="", skip=0):
     return metas if isinstance(metas, list) else []
 
 
-def _paged(kind, catalog, genre, pages, sink, seen, budget=0):
+def _paged(kind, catalog, genre, pages, sink, seen, budget=0, flush=None):
+    """Walk a rail page by page, fetching a window of pages at a time.
+
+    Pages are consumed strictly in order so the newest-first ordering survives,
+    and the walk stops at the first empty page (that is how Cinemeta signals the
+    end of a rail).
+    """
     start = len(sink)
-    for page in range(pages):
-        if genre and page:
-            # Cinemeta only serves the first page of a genre rail.
-            return
+    if genre:
+        # Cinemeta only serves the first page of a genre rail.
+        pages = min(pages, 1)
+    page = 0
+    barren = 0
+    while page < pages:
         if budget and len(sink) - start >= budget:
             return
-        metas = _catalog(kind, catalog, genre, skip=page * 50)
-        if not metas:
+        window = range(page, min(page + PAGE_WORKERS, pages))
+        with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as pool:
+            results = list(pool.map(
+                lambda p: _catalog(kind, catalog, genre, skip=p * PAGE_SIZE), window))
+        exhausted = False
+        for metas in results:
+            if not metas:
+                exhausted = True
+                break
+            fresh = 0
+            for meta in metas:
+                imdb_id = str(meta.get("imdb_id") or "")
+                if not imdb_id or imdb_id in seen:
+                    continue
+                seen.add(imdb_id)
+                record = record_from_meta(meta, kind)
+                if record:
+                    sink.append(record)
+                    fresh += 1
+            if fresh:
+                barren = 0
+            else:
+                # Rails overlap heavily (the year rail starts with the same
+                # newest titles as `top`), so a barren window is normal. Only
+                # give up after several in a row.
+                barren += 1
+                if barren >= 20:
+                    exhausted = True
+                    break
+            if flush:
+                flush()
+        if exhausted:
             return
-        fresh = 0
-        for meta in metas:
-            imdb_id = str(meta.get("imdb_id") or "")
-            if not imdb_id or imdb_id in seen:
-                continue
-            seen.add(imdb_id)
-            record = record_from_meta(meta, kind)
-            if record:
-                sink.append(record)
-                fresh += 1
-        if fresh == 0:
-            return
-        time.sleep(PAGE_DELAY)
+        page += PAGE_WORKERS
+        if PAGE_DELAY:
+            time.sleep(PAGE_DELAY)
 
 
 def collect(limit=None, on_batch=None, batch_size=200):
     """Harvest movie and series records from every catalog route.
 
-    The budget is split per content type so a long movie rail can never starve
-    the series rails (and the other way round).
+    The `year` rail is the deep one: it is a single global newest-first list and
+    Cinemeta keeps serving fresh pages for any `skip` offset, so one long walk
+    reaches tens of thousands of distinct titles. `top` and the genre rails are
+    shallow (they stop around 20k and 50 records) and only top the pile up.
+
+    The budget is split per content type so a long movie walk can never starve
+    the series walk (and the other way round).
     """
     limit = COLLECT_LIMIT if limit is None else limit
     unlimited = limit <= 0
-    current_year = time.gmtime().tm_year
     records = []
     seen = set()
     per_kind = 0 if unlimited else max(50, limit // 2)
+    flushed = 0
 
     def full():
         return not unlimited and len(records) >= limit
+
+    def flush():
+        """Hand finished records to the caller as we go, so a long walk still
+        writes to the database instead of buffering everything in memory."""
+        nonlocal flushed
+        if not on_batch:
+            return
+        while len(records) - flushed >= batch_size:
+            on_batch(records[flushed:flushed + batch_size])
+            flushed += batch_size
 
     for kind in ("movie", "series"):
         if full():
             break
         start = len(records)
-        _paged(kind, "top", "", MAX_PAGES, records, seen, per_kind)
-        for year in (current_year, current_year - 1):
-            if per_kind and len(records) - start >= per_kind:
-                break
-            _paged(kind, "year", str(year), YEAR_PAGES, records, seen, per_kind)
+
+        def spent():
+            return per_kind and len(records) - start >= per_kind
+
+        # The `year` rail is one global newest-first list (~34k movies, ~10k
+        # series) and `skip` is a plain offset into it, so a single deep walk
+        # reaches everything. Passing a year name would just re-read page 1.
+        # It runs first because `top` starts with the same newest titles and
+        # would otherwise leave the year walk with nothing but overlap.
+        _paged(kind, "year", "", YEAR_PAGES, records, seen, per_kind, flush)
+        _paged(kind, "top", "", MAX_PAGES, records, seen, per_kind, flush)
+        flush()
         for genre in GENRE_RAILS:
-            if per_kind and len(records) - start >= per_kind:
+            if spent() or full():
                 break
-            _paged(kind, "top", genre, GENRE_PAGES, records, seen, per_kind)
+            _paged(kind, "top", genre, GENRE_PAGES, records, seen, per_kind, flush)
 
     if YTS_ENABLED and not full():
         records.extend(_yts_records(seen, limit, unlimited))
 
-    if on_batch:
-        for start in range(0, len(records), batch_size):
-            on_batch(records[start:start + batch_size])
+    if on_batch and flushed < len(records):
+        on_batch(records[flushed:])
     return records
 
 

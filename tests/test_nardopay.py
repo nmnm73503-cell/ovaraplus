@@ -223,7 +223,7 @@ class NardoPayTests(unittest.TestCase):
             "weekly": (3000, "2564.10", "3000.00", 7, None),
             "monthly": (10000, "8547.01", "10000.00", None, 1),
             "semiannual": (30000, "25641.02", "29999.99", None, 6),
-            "yearly": (50000, "42735.04", "50000.00", None, 12),
+            "yearly": (60000, "51282.05", "60000.00", None, 12),
         }
         self.assertEqual(set(app.PLANS), set(expected))
         for key, (target, base, total, days, months) in expected.items():
