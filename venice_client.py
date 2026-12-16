@@ -20,6 +20,18 @@ DEFAULT_MODEL = "glm-5-3-flash-uncensored"
 RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 
 
+class VeniceError(RuntimeError):
+    """Venice call failure. `status` is the HTTP code, or None if unreachable."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def retryable(self) -> bool:
+        return self.status in RETRY_STATUS
+
+
 def load_dotenv(path: Path | None = None) -> None:
     """Load KEY=VALUE pairs from .env into os.environ (does not override)."""
     env_path = path or (ROOT / ".env")
@@ -66,13 +78,14 @@ def _post(path: str, payload: dict, *, api_key: str, base_url: str, timeout: int
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")[:400]
         if error.code == 401:
-            raise RuntimeError(
+            raise VeniceError(
                 "401 from Venice - VENICE_API_KEY is invalid or revoked. "
-                "Get a fresh key at https://venice.ai/settings/api"
+                "Get a fresh key at https://venice.ai/settings/api",
+                status=401,
             ) from error
-        raise RuntimeError(f"HTTP {error.code} from Venice: {detail}") from error
+        raise VeniceError(f"HTTP {error.code} from Venice: {detail}", status=error.code) from error
     except urllib.error.URLError as error:
-        raise RuntimeError(f"Cannot reach Venice at {base_url}: {error.reason}") from error
+        raise VeniceError(f"Cannot reach Venice at {base_url}: {error.reason}") from error
 
 
 def chat_completion(
@@ -105,12 +118,12 @@ def chat_completion(
                 base_url=settings["base_url"],
             )
             return (data["choices"][0]["message"].get("content") or "").strip()
-        except RuntimeError as error:
+        except VeniceError as error:
             last = error
-            if "401" in str(error) or attempt == retries - 1:
+            if not error.retryable or attempt == retries - 1:
                 raise
             time.sleep(2**attempt)
-    raise last or RuntimeError("Venice request failed")
+    raise last or VeniceError("Venice request failed")
 
 
 def chat_messages(

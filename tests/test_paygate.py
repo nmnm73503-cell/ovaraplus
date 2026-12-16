@@ -347,7 +347,8 @@ class PayGateConfigTests(unittest.TestCase):
         ), mock.patch.object(app.urllib.request, "urlopen", return_value=response) as urlopen:
             address_in, checkout = app.create_paygate_checkout("order-123", plan, "a@b.test")
         requested = urlopen.call_args[0][0]
-        self.assertIn("callback=https%3A%2F%2Fovaraplus.com%2Fapi%2Fwebhooks%2Fpaygate%3Forder%3Dorder-123", requested)
+        self.assertIn("callback=https%3A%2F%2Fovaraplus.com%2Fapi%2Fwebhooks%2Fpaygate%3Forder%3Dorder-123", requested.full_url)
+        self.assertEqual(requested.get_header("User-agent"), app.PAYGATE_USER_AGENT)
         self.assertEqual(address_in, "enc/addr==")
         self.assertTrue(checkout.startswith("https://pay.ovaraplus.com/pay.php?"))
         self.assertIn("amount=24.00", checkout)

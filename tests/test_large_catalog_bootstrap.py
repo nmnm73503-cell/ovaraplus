@@ -87,7 +87,7 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["source"], "catalog")
         self.assertEqual(payload["items"], [])
-        self.assertEqual([row["id"] for row in payload["rows"]], ["new", "trending"])
+        self.assertEqual([row["id"] for row in payload["rows"]], ["new", "popular"])
         self.assertTrue(all(not row["items"] and row["note"] for row in payload["rows"]))
 
     def test_verified_genres_appear_on_home_shelves_and_first_in_grid(self):

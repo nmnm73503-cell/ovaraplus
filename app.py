@@ -120,6 +120,8 @@ PAYGATE_CALLBACK_PUBLIC_KEY = (
 )
 # Card invoices are priced in USD; the provider list has no TZS.
 PAYGATE_INVOICE_CURRENCY = os.environ.get("OVARA_PAYGATE_INVOICE_CURRENCY", "USD").strip().upper()
+# PayGate's edge answers 403 to the default Python-urllib agent, so send a real one.
+PAYGATE_USER_AGENT = "OvaraPlus/1.0 (+https://ovaraplus.com)"
 SMTP_USER = os.environ.get("OVARA_SMTP_USER", "").strip()
 SMTP_PASSWORD = os.environ.get("OVARA_SMTP_PASSWORD", "").strip()
 # Defaults point at the hosted support mailbox so no Google account is involved.
@@ -1115,7 +1117,10 @@ def create_paygate_checkout(order_id, plan, email):
         "address": PAYGATE_PAYOUT_ADDRESS,
         "callback": callback,
     })
-    with urllib.request.urlopen(wallet_url, timeout=20) as response:
+    with urllib.request.urlopen(
+        urllib.request.Request(wallet_url, headers={"User-Agent": PAYGATE_USER_AGENT}),
+        timeout=20,
+    ) as response:
         wallet = json.loads(response.read(65536))
     address_in = str(wallet.get("address_in") or "").strip() if isinstance(wallet, dict) else ""
     if not address_in:
