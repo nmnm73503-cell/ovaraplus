@@ -36,7 +36,7 @@ class LivePruneTests(unittest.TestCase):
             [("live-ok", "ok"), ("live-bad", "bad"), ("live-nourl", "nourl"),
              ("movie-bad", "bad")],
         )
-        self.assertEqual(app.prune_dead_live_channels(self.db), 1)
+        self.assertEqual(app.prune_dead_live_channels(self.db), (1, 0))
         enabled = {
             row["id"]: row["enabled"]
             for row in self.db.execute("SELECT id, enabled FROM content")
@@ -50,19 +50,23 @@ class LivePruneTests(unittest.TestCase):
     def test_prune_is_idempotent(self):
         self.db.execute("INSERT INTO content (id, content_type, enabled) VALUES ('live-bad', 'live', 1)")
         self.db.execute("INSERT INTO live_probe (id, status) VALUES ('live-bad', 'bad')")
-        self.assertEqual(app.prune_dead_live_channels(self.db), 1)
-        self.assertEqual(app.prune_dead_live_channels(self.db), 0)
+        self.assertEqual(app.prune_dead_live_channels(self.db), (1, 0))
+        self.assertEqual(app.prune_dead_live_channels(self.db), (0, 0))
 
-    def test_recovered_channel_can_be_reenabled(self):
+    def test_recovered_channel_is_reenabled(self):
         self.db.execute("INSERT INTO content (id, content_type, enabled) VALUES ('live-x', 'live', 1)")
         self.db.execute("INSERT INTO live_probe (id, status) VALUES ('live-x', 'bad')")
         app.prune_dead_live_channels(self.db)
         self.db.execute("UPDATE live_probe SET status = 'ok' WHERE id = 'live-x'")
-        self.db.execute("UPDATE content SET enabled = 1 WHERE id = 'live-x'")
-        self.assertEqual(app.prune_dead_live_channels(self.db), 0)
+        self.assertEqual(app.prune_dead_live_channels(self.db), (0, 1))
         self.assertEqual(
             self.db.execute("SELECT enabled FROM content WHERE id = 'live-x'").fetchone()[0], 1
         )
+
+    def test_restore_leaves_manually_disabled_rows_alone(self):
+        self.db.execute("INSERT INTO content (id, content_type, enabled) VALUES ('live-y', 'live', 0)")
+        self.db.execute("INSERT INTO live_probe (id, status) VALUES ('live-y', 'ok')")
+        self.assertEqual(app.prune_dead_live_channels(self.db), (0, 1))
 
 
 if __name__ == "__main__":

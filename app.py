@@ -2637,7 +2637,7 @@ def repair_radio_live_separation(db):
 
 
 def prune_dead_live_channels(db):
-    """Disable live rows whose probed stream never answered.
+    """Disable live rows whose probed stream never answered, re-enable recovered ones.
 
     `live_probe` holds one row per content id, written by the liveness sweep.
     Rows that were never probed are left alone, so this is safe to re-run.
@@ -2650,7 +2650,15 @@ def prune_dead_live_channels(db):
     ).fetchall():
         db.execute("UPDATE content SET enabled = 0 WHERE id = ?", (row["id"],))
         pruned += 1
-    return pruned
+    restored = 0
+    for row in db.execute(
+        """SELECT c.id FROM content c
+           JOIN live_probe p ON p.id = c.id
+           WHERE c.content_type = 'live' AND c.enabled = 0 AND p.status = 'ok'"""
+    ).fetchall():
+        db.execute("UPDATE content SET enabled = 1 WHERE id = ?", (row["id"],))
+        restored += 1
+    return pruned, restored
 
 
 def normalize_stored_countries(db):
@@ -3674,7 +3682,7 @@ def run_deploy_catalog_sync():
             summary["server_names_normalized"] = normalize_all_server_names(db)
             summary["countries_normalized"] = normalize_stored_countries(db)
             summary["radio_live_repaired"] = repair_radio_live_separation(db)
-            summary["dead_live_pruned"] = prune_dead_live_channels(db)
+            summary["dead_live_pruned"], summary["dead_live_restored"] = prune_dead_live_channels(db)
             summary["finished_at"] = now_iso()
             sync_state_set(db, "deploy_sync_running", "0")
             sync_state_set(db, "deploy_sync_last_at", summary["finished_at"])
@@ -6077,13 +6085,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             with connect_db() as db:
-                pruned = prune_dead_live_channels(db)
+                pruned, restored = prune_dead_live_channels(db)
                 db.execute(
                     "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (user["id"], "", "Live prune", f"Disabled {pruned} dead live channels", now_iso()),
+                    (user["id"], "", "Live prune",
+                     f"Disabled {pruned} dead live channels, restored {restored}", now_iso()),
                 )
                 db.commit()
-            return self.send_json(200, {"ok": True, "pruned": pruned})
+            return self.send_json(200, {"ok": True, "pruned": pruned, "restored": restored})
         if path == "/api/admin/catalog/vod-bulk-sync":
             user = self.require_user("admin")
             if not user:
