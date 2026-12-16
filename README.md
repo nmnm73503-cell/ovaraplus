@@ -2,7 +2,7 @@
 
 ## Venice AI & StreamX in this chat (Cursor MCP)
 
-**Venice AI** is the main agent integration: add **`VENICE_API_KEY`** to **`.env`** (see [`.env.example`](.env.example)), reload MCP in **Cursor Settings**, then use Venice tools from chat. **StreamX** adds movie/TV metadata tools. Setup: [`.cursor/mcp.json`](.cursor/mcp.json) · [`mcp/README.md`](mcp/README.md).
+**Venice AI** is the main agent integration: add **`VENICE_API_KEY`** to **`.env`** (see [`.env.example`](.env.example)), reload MCP, then use Venice tools from chat. **StreamX** adds movie/TV metadata tools. Setup: [`.vscode/mcp.json`](.vscode/mcp.json) (VS Code) · [`.cursor/mcp.json`](.cursor/mcp.json) (Cursor) · [`mcp/README.md`](mcp/README.md).
 
 ## One-click deploy (GitHub)
 
@@ -124,7 +124,7 @@ Crypto-only, no custodian, no KYC. The rail is inert until configured: with `OVA
 3. Set `OVARA_BTCPAY_URL`, `OVARA_BTCPAY_STORE_ID`, `OVARA_BTCPAY_API_KEY`, and `OVARA_BTCPAY_WEBHOOK_SECRET` in the ignored `.env`, then restart.
 4. Use a watch-only wallet: BTCPay holds the xpub, signing stays on your own device. Sweep to cold storage on a schedule; never leave a balance on the server.
 
-`OVARA_PAYMENT_RAILS` controls which buttons appear (`btcpay,nowpayments` by default). Remove a rail to hide it without touching code. Access is granted only by a webhook whose `BTCPay-Sig` HMAC-SHA256 matches the raw body and whose invoice maps to a stored order; duplicates are idempotent and browser redirects never grant access.
+`OVARA_PAYMENT_RAILS` controls which buttons appear (`btcpay,paygate` by default). Remove a rail to hide it without touching code. Access is granted only by a webhook whose `BTCPay-Sig` HMAC-SHA256 matches the raw body and whose invoice maps to a stored order; duplicates are idempotent and browser redirects never grant access.
 
 ## Support address and mail
 
@@ -140,11 +140,44 @@ relay, which itself relays through Private Email, so also no Google), and `gmail
 (direct, fallback). See `docs/DNS-RECORDS.md` for the published DMARC record and
 the relay DKIM key.
 
-## NOWPayments setup (card rail)
+## PayGate.to setup (card rail)
 
-Cards, Apple Pay and Google Pay, settled as BTC to our own wallet. NOWPayments is
-non-custodial: it never holds a balance for us, it forwards the coins. The rail is
+Cards, Apple Pay, Google Pay, PayPal, Cash App and bank transfer, settled as USDC on
+Polygon to our own wallet. PayGate.to needs **no account, no signup, no KYB and no
+API key**, so there is nothing to register and nothing to get frozen. The rail is
 inert until configured, and the Card button hides itself when it is not.
+
+1. Get a free dedicated endpoint at `https://paygate.to/`. It is shown once — keep it
+   secret, it is the only credential.
+2. Point a checkout subdomain at it. `pay.ovaraplus.com` is an A record to this VPS
+   and an nginx vhost that proxies to the endpoint, so the payer never sees
+   `paygate.to` in the address bar.
+3. Set `OVARA_PAYGATE_API_URL`, `OVARA_PAYGATE_CHECKOUT_DOMAIN`,
+   `OVARA_PAYGATE_PAYOUT_ADDRESS`, `OVARA_PAYGATE_CALLBACK_BASE` and
+   `OVARA_PAYGATE_CALLBACK_PUBLIC_KEY` in the ignored `.env`, then restart.
+4. Run one real low-value card payment before enabling the rail publicly.
+
+`OVARA_PAYGATE_PAYOUT_ADDRESS` must be a self-custodial `0x` address — PayGate pays
+out on Polygon only, so a BTC address is rejected. Ours is derived from the same
+BIP84 mnemonic as the Bitcoin wallet, at `m/44'/60'/0'/0/0`. The Card button stays
+hidden until the address is valid.
+
+Checkout mints a single-use receiving address per order and stores the order as
+`pending`. Access is granted only by a callback whose `X-PayGate-Signature` is a
+valid RSA-2048/SHA-256 signature over the callback URL plus its raw query string,
+and whose order reference, coin and settled amount all match the stored order.
+Duplicate callbacks are idempotent on `txid_in`. Browser redirects never grant
+access. The provider takes its cut before forwarding, so a settled amount down to
+90% of the order total is accepted; anything below that is treated as underpayment.
+
+Card payouts land as USDC on Polygon, not BTC. The $2 weekly plan is below the
+Polygon→BTC swap minimum, so small payments accumulate as USDC and are swapped in
+batches.
+
+## NOWPayments setup (dormant second card rail)
+
+Kept in the code but off by default. It needs an account and KYB, which PayGate.to
+does not, so it is only worth enabling if PayGate ever fails.
 
 1. Create a NOWPayments account and complete KYB. The card on-ramp (Banxa) requires
    it before live card payments; crypto-only invoices work without it.
@@ -152,8 +185,8 @@ inert until configured, and the Card button hides itself when it is not.
    set the callback URL to `https://ovaraplus.com/api/webhooks/nowpayments` and copy
    the IPN secret.
 3. Set `NOWPAYMENTS_API_KEY`, `NOWPAYMENTS_IPN_SECRET` and `NOWPAYMENTS_PAYOUT_ADDRESS`
-   in the ignored `.env` (or `NP.env`, which loads first), then restart. Never paste a
-   secret into the browser or chat.
+   in the ignored `.env` (or `NP.env`, which loads first), add `nowpayments` to
+   `OVARA_PAYMENT_RAILS`, then restart. Never paste a secret into the browser or chat.
 4. Run one real low-value card payment before enabling the rail publicly.
 
 `NOWPAYMENTS_PAYOUT_ADDRESS` is our own BTC address and is sent on every invoice as

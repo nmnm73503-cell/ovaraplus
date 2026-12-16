@@ -1,0 +1,17 @@
+{
+  "servers": {
+    "venice": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["${workspaceFolder}/mcp/run-venice-mcp.sh"]
+    },
+    "streamx": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${workspaceFolder}/mcp/server.mjs"],
+      "env": {
+        "STREAMX_API_BASE": "https://api.streamx.qzz.io"
+      }
+    }
+  }
+}

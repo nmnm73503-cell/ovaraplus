@@ -22,7 +22,7 @@ const state = {
   expiryNotified: false,
 };
 
-const RAIL_LABELS = { btcpay: "Bitcoin", nowpayments: "Card" };
+const RAIL_LABELS = { btcpay: "Bitcoin", paygate: "Card", nowpayments: "Card" };
 
 const SEARCH_PLACEHOLDERS = {
   live: "Search live TV channels…",
@@ -386,6 +386,50 @@ try {
   favorites = new Set();
 }
 
+const HISTORY_KEY = "ovara-history";
+const HISTORY_LIMIT = 60;
+let watchHistory = [];
+
+function loadWatchHistory() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+    watchHistory = Array.isArray(saved)
+      ? saved.filter((entry) => entry && typeof entry.id === "string").slice(0, HISTORY_LIMIT)
+      : [];
+  } catch {
+    watchHistory = [];
+  }
+}
+
+function saveWatchHistory() {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(watchHistory.slice(0, HISTORY_LIMIT)));
+  } catch {
+    /* storage full or blocked — history is a nicety, never fatal */
+  }
+}
+
+function recordWatch(item, season = 1, episode = 1) {
+  if (!item?.id) return;
+  const entry = {
+    id: item.id,
+    title: item.title || "",
+    poster_url: item.poster_url || "",
+    content_type: item.content_type || "movie",
+    season: item.content_type === "series" ? Number(season) || 1 : 0,
+    episode: item.content_type === "series" ? Number(episode) || 1 : 0,
+    at: Date.now(),
+  };
+  watchHistory = [entry, ...watchHistory.filter((row) => row.id !== entry.id)].slice(0, HISTORY_LIMIT);
+  saveWatchHistory();
+}
+
+function historyEntryFor(id) {
+  return watchHistory.find((entry) => entry.id === id) || null;
+}
+
+loadWatchHistory();
+
 function escapeHTML(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -674,12 +718,13 @@ function catalogQueryParams(offset, limit) {
   params.set("view", catalogViewParam());
   const q = viewSearchText();
   if (q) params.set("q", q);
-  if (state.country && state.country !== "All countries" && (state.view === "live" || state.view === "radio")) {
+  // Search ignores the browse filters so a genre or country never hides a match.
+  if (!q && state.country && state.country !== "All countries" && (state.view === "live" || state.view === "radio")) {
     params.set("country", state.country);
-  } else if ((state.view === "live" || state.view === "radio") && state.localCountry) {
+  } else if (!q && (state.view === "live" || state.view === "radio") && state.localCountry) {
     params.set("prefer_country", state.localCountry);
   }
-  if (state.category && (state.view === "movies" || state.view === "series")) {
+  if (!q && state.category && (state.view === "movies" || state.view === "series")) {
     params.set("category", state.category);
   }
   if (!q && (state.view === "movies" || state.view === "series")) {
@@ -805,7 +850,7 @@ function applyCatalogHeaderUi(searching) {
 }
 
 function usesPagedBrowse() {
-  return usesPaginatedCatalog() && (state.view === "movies" || state.view === "series");
+  return usesPaginatedCatalog() && (state.view === "movies" || state.view === "series") && !viewSearchText();
 }
 
 function catalogTitles(searching) {
@@ -866,17 +911,20 @@ function paintBrowseShelves(rows, note = "") {
     return;
   }
   rowsHost.innerHTML = `${note ? `<p class="browse-source-note">${escapeHTML(note)}</p>` : ""}${usable.map((row) => `
-    <section class="browse-row" id="shelf-${escapeHTML(row.id)}">
+    <section class="browse-row" id="shelf-${escapeHTML(row.id)}" data-row-id="${escapeHTML(row.id)}">
       <div class="browse-row-head">
         <div><h2>${escapeHTML(row.title)}</h2><p class="browse-row-note">${escapeHTML([row.year, state.category, row.sort].filter(Boolean).join(" · "))}</p></div>
         ${row.items?.length ? `<div class="browse-row-actions">
           ${state.shelfShift > 1 ? '<button type="button" class="small-button" data-shelf-previous="1">Previous</button>' : ""}
-          ${row.items.length >= 18 ? '<button type="button" class="small-button" data-shelf-more="1">More in this order</button>' : ""}
+          <button type="button" class="small-button" data-shelf-more="1">More</button>
           <button type="button" class="small-button" data-shelf-jump="grid">Full library</button>
         </div>` : ""}
       </div>
-      ${row.items?.length ? `<div class="browse-rail">${row.items.map(renderRecommendationCard).join("")}</div>`
-        : `<p class="browse-row-note">${escapeHTML(row.note)}</p>`}
+      ${row.items?.length ? `<div class="browse-rail-wrap">
+        <button type="button" class="rail-arrow rail-arrow-left" data-rail-scroll="-1" aria-label="Scroll ${escapeHTML(row.title)} left">‹</button>
+        <div class="browse-rail">${row.items.map(renderRecommendationCard).join("")}</div>
+        <button type="button" class="rail-arrow rail-arrow-right" data-rail-scroll="1" aria-label="Scroll ${escapeHTML(row.title)} right">›</button>
+      </div>` : `<p class="browse-row-note">${escapeHTML(row.note)}</p>`}
     </section>`).join("")}`;
 }
 
@@ -904,9 +952,68 @@ function renderRecommendationCard(item) {
   </button>`;
 }
 
+function myListMarquee(label, entries, options = {}) {
+  const { greyed = false, searchbar = false, empty = "" } = options;
+  const cards = entries.map((entry) => {
+    const poster = entry.poster_url
+      ? `<img src="${escapeHTML(apiUrl(`/api/artwork/${encodeURIComponent(entry.id)}`))}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+      : "";
+    const episode = entry.content_type === "series" && entry.season
+      ? `<span class="marquee-episode">S${entry.season} · E${entry.episode}</span>` : "";
+    return `<button type="button" class="marquee-card" data-content-open="${escapeHTML(entry.id)}" title="${escapeHTML(displayTitle(entry.title))}">
+      <span class="marquee-poster">${poster}</span>
+      <strong>${escapeHTML(displayTitle(entry.title))}</strong>${episode}
+    </button>`;
+  }).join("");
+  const track = cards
+    ? `<div class="marquee-track">${cards}${cards}</div>`
+    : `<p class="marquee-empty">${escapeHTML(empty)}</p>`;
+  return `<section class="marquee-row${greyed ? " marquee-greyed" : ""}" data-marquee="${escapeHTML(label)}">
+    <div class="marquee-head">
+      <h2>${escapeHTML(label)}</h2>
+      ${searchbar ? `<label class="search-wrap marquee-search"><span aria-hidden="true">⌕</span><input type="text" id="mylist-search-input" placeholder="Search movies or series…" aria-label="Search movies or series"></label>` : ""}
+    </div>
+    <div class="marquee-window">${track}</div>
+  </section>`;
+}
+
+function renderMyListRows() {
+  const host = $("#mylist-rows");
+  if (!host) return;
+  const byId = new Map((state.bootstrap?.content || []).map((item) => [item.id, item]));
+  const resolve = (entry) => {
+    const item = byId.get(entry.id);
+    return item ? { ...entry, title: item.title, poster_url: item.poster_url, content_type: item.content_type } : entry;
+  };
+  const continueEntries = watchHistory
+    .filter((entry) => entry.content_type === "movie" || entry.content_type === "series")
+    .slice(0, 24)
+    .map(resolve);
+  const savedEntries = [...favorites]
+    .map((id) => byId.get(id))
+    .filter((item) => item && (item.content_type === "movie" || item.content_type === "series"))
+    .slice(0, 24);
+  const watchedIds = new Set(watchHistory.map((entry) => entry.id));
+  const previousEntries = watchHistory
+    .filter((entry) => !favorites.has(entry.id))
+    .slice(0, 24)
+    .map(resolve);
+  host.innerHTML = [
+    myListMarquee("Continue watching", continueEntries, {
+      searchbar: true, empty: "Play a movie or series and it lands here.",
+    }),
+    myListMarquee("Added to my list", savedEntries, { empty: "Tap the heart on any title to save it." }),
+    myListMarquee("Previously watched", previousEntries.filter((entry) => watchedIds.has(entry.id)), {
+      greyed: true, empty: "Nothing watched yet.",
+    }),
+  ].join("");
+  host.classList.remove("hidden");
+}
+
 async function renderCatalog() {
   syncCatalogSearchUi();
   const searching = Boolean(viewSearchText());
+  if (state.view !== "my-list") $("#mylist-rows")?.classList.add("hidden");
   if (usesPaginatedCatalog() && state.view !== "my-list" && state.view !== "plan" && state.view !== "admin") {
     const renderId = ++state.catalogRenderGeneration;
     applyCatalogHeaderUi(searching);
@@ -1009,6 +1116,8 @@ async function renderCatalog() {
     $("#catalog-description").textContent = description;
     $("#country-browser").classList.add("hidden");
     $("#recommendations-section")?.classList.add("hidden");
+    renderMyListRows();
+    $("#catalog-grid").replaceChildren();
     let items = allItems.filter((item) => favorites.has(item.id));
     if (usesPaginatedCatalog() && favorites.size) {
       const renderId = ++state.catalogRenderGeneration;
@@ -1057,9 +1166,11 @@ async function renderCatalog() {
     else if (state.view === "series") sectionMatches = item.content_type === "series";
     const countryMatches = state.country === "All countries"
       || !["live", "radio"].includes(state.view)
+      || searching
       || countryLabelMatches(item.country, state.country);
     const categoryMatches = !state.category
       || !["movies", "series"].includes(state.view)
+      || searching
       || (state.view === "movies" && MOVIE_GENRE_FILTERS.includes(state.category)
         ? movieGenreMatches(item, state.category)
         : state.view === "series" && SERIES_GENRE_FILTERS.includes(state.category)
@@ -1377,6 +1488,7 @@ async function startTitlePlayback(item, season = 1, episode = 1) {
     }
   }
   if (isRadioItem(item)) updateRadioStage(item, true);
+  recordWatch(item, playSeason, playEpisode);
   const select = $("#player-server-select");
   select.innerHTML = item.servers.map((server, index) => `<option value="${index}">${escapeHTML(server.name)}</option>`).join("");
   select.onchange = () => renderPlayer(item, Number(select.value));
@@ -2214,6 +2326,14 @@ function navigate(view) {
     if (["movies", "series"].includes(previousView) || ["movies", "series"].includes(view)) {
       state.shelfShift = 1;
     }
+    // Drop the previous view's cards before the new fetch resolves so nothing bleeds through.
+    state.catalogRenderGeneration += 1;
+    state.visibleItems = [];
+    state.visibleCount = 0;
+    $("#catalog-grid")?.replaceChildren();
+    $("#catalog-grid")?.classList.add("hidden");
+    $("#catalog-pagination")?.replaceChildren();
+    $("#empty-catalog")?.classList.add("hidden");
   }
   const panel = ["live", "movies", "series", "radio", "my-list"].includes(view) ? "home" : view;
   const catalogView = ["live", "movies", "series", "radio"].includes(view);
@@ -2907,6 +3027,18 @@ async function finishPasswordReset(event) {
 }
 
 function wireEvents() {
+  $("#mylist-rows")?.addEventListener("click", (event) => {
+    const openButton = event.target.closest("[data-content-open]");
+    if (openButton?.dataset.contentOpen) void openContent(openButton.dataset.contentOpen);
+  });
+  $("#mylist-rows")?.addEventListener("input", (event) => {
+    if (event.target.id !== "mylist-search-input") return;
+    const query = event.target.value.trim().toLowerCase();
+    $$(".marquee-row[data-marquee='Continue watching'] .marquee-card").forEach((card) => {
+      const title = String(card.title || "").toLowerCase();
+      card.classList.toggle("hidden", Boolean(query) && !title.includes(query));
+    });
+  });
   $("#catalog-grid").addEventListener("click", (event) => {
     const openButton = event.target.closest("[data-content-open]");
     if (openButton) {
@@ -2920,6 +3052,7 @@ function wireEvents() {
       else favorites.add(id);
       localStorage.setItem("ovara-favorites", JSON.stringify([...favorites]));
       void renderCatalog();
+      if (state.view === "my-list") renderMyListRows();
     }
   });
   $("#expiry-banner")?.addEventListener("click", (event) => {
@@ -3021,6 +3154,15 @@ function wireEvents() {
     if (button?.dataset.contentId) void openContent(button.dataset.contentId);
   });
   $("#recommendations-section")?.addEventListener("click", (event) => {
+    const arrow = event.target.closest("[data-rail-scroll]");
+    if (arrow) {
+      const rail = arrow.closest(".browse-rail-wrap")?.querySelector(".browse-rail");
+      if (rail) {
+        const step = Math.max(240, rail.clientWidth * 0.8);
+        rail.scrollBy({ left: step * Number(arrow.dataset.railScroll), behavior: "smooth" });
+      }
+      return;
+    }
     const previous = event.target.closest("[data-shelf-previous]");
     if (previous) {
       state.shelfShift = Math.max(1, (state.shelfShift || 1) - 1);
@@ -3037,8 +3179,8 @@ function wireEvents() {
     if (jump) {
       const target = jump.dataset.shelfJump === "new"
         ? "#shelf-new"
-        : jump.dataset.shelfJump === "trending"
-          ? "#shelf-trending"
+        : jump.dataset.shelfJump === "popular"
+          ? "#shelf-popular"
           : "#catalog-grid";
       document.querySelector(target)?.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
@@ -3094,7 +3236,7 @@ async function startApp() {
     if (!$("#title-stage")?.classList.contains("hidden")) return;
     state.shelfShift = Math.min(500, (state.shelfShift || 1) + 1);
     void loadRecommendations(true);
-  }, 8 * 60 * 1000);
+  }, 4 * 60 * 1000);
 }
 
 function showRoute(showChooser) {

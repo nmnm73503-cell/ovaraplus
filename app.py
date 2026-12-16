@@ -11,6 +11,7 @@ import smtplib
 import subprocess
 import threading
 import base64
+import binascii
 import select
 import signal
 import tempfile
@@ -102,6 +103,23 @@ NOWPAYMENTS_INVOICE_CURRENCY = os.environ.get("NOWPAYMENTS_INVOICE_CURRENCY", "U
 # instead of sitting in a NOWPayments balance, so there is nothing to withdraw.
 NOWPAYMENTS_PAYOUT_ADDRESS = os.environ.get("NOWPAYMENTS_PAYOUT_ADDRESS", "").strip()
 NOWPAYMENTS_PAYOUT_CURRENCY = os.environ.get("NOWPAYMENTS_PAYOUT_CURRENCY", "btc").strip().lower()
+# PayGate.to card rail. No signup, no KYB, no API key: we hand it a self-custodial
+# USDC (Polygon) address per order and it forwards the money there. BTC needs a
+# second hop, so card money lands as USDC and is swapped out of band.
+PAYGATE_API_URL = os.environ.get("OVARA_PAYGATE_API_URL", "").strip().rstrip("/")
+# Hosted checkout page. Must be our own domain proxied to the PayGate endpoint.
+PAYGATE_CHECKOUT_DOMAIN = os.environ.get("OVARA_PAYGATE_CHECKOUT_DOMAIN", "").strip().strip("/")
+# Self-custodial Polygon address that receives the USDC payout.
+PAYGATE_PAYOUT_ADDRESS = os.environ.get("OVARA_PAYGATE_PAYOUT_ADDRESS", "").strip()
+# Public callback URL without a query string; the order id is appended per order.
+PAYGATE_CALLBACK_BASE = os.environ.get("OVARA_PAYGATE_CALLBACK_BASE", "").strip()
+# PayGate signs every callback with a service-wide RSA key. Pinned, not fetched.
+# Env files cannot hold newlines, so `\n` escapes are expanded here.
+PAYGATE_CALLBACK_PUBLIC_KEY = (
+    os.environ.get("OVARA_PAYGATE_CALLBACK_PUBLIC_KEY", "").strip().replace("\\n", "\n")
+)
+# Card invoices are priced in USD; the provider list has no TZS.
+PAYGATE_INVOICE_CURRENCY = os.environ.get("OVARA_PAYGATE_INVOICE_CURRENCY", "USD").strip().upper()
 SMTP_USER = os.environ.get("OVARA_SMTP_USER", "").strip()
 SMTP_PASSWORD = os.environ.get("OVARA_SMTP_PASSWORD", "").strip()
 # Defaults point at the hosted support mailbox so no Google account is involved.
@@ -123,10 +141,10 @@ BTCPAY_WEBHOOK_SECRET = os.environ.get("OVARA_BTCPAY_WEBHOOK_SECRET", "").strip(
 # BTCPay settles in the store currency; orders are priced in TZS, so the
 # invoice is created in TZS and BTCPay quotes the BTC/XMR amount itself.
 BTCPAY_INVOICE_CURRENCY = os.environ.get("OVARA_BTCPAY_INVOICE_CURRENCY", "TZS").strip().upper()
-# Comma-separated rails offered at checkout. NOWPayments is card, BTCPay is crypto.
+# Comma-separated rails offered at checkout. PayGate is card, BTCPay is crypto.
 PAYMENT_RAILS = [
     rail.strip().lower()
-    for rail in os.environ.get("OVARA_PAYMENT_RAILS", "btcpay,nowpayments").split(",")
+    for rail in os.environ.get("OVARA_PAYMENT_RAILS", "btcpay,paygate").split(",")
     if rail.strip()
 ]
 PLANS = pricing.SUBSCRIPTION_PLANS
@@ -217,6 +235,7 @@ ALLOWED_WEB_ORIGIN_SUFFIXES = tuple(
     if suffix.strip()
 )
 CONTENT_TYPES = {"live", "movie", "series"}
+SEARCH_RESULT_LIMIT = 5
 COUNTRY_NAMES = {**country_data.ISO_COUNTRY_NAMES}
 MOVIE_GENRE_FILTERS = (
     "Action",
@@ -766,6 +785,22 @@ def valid_btc_address(value):
     return ""
 
 
+def valid_evm_address(value):
+    """Accept a 0x-prefixed 20-byte EVM address (Polygon payouts)."""
+    address = str(value or "").strip()
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+        return ""
+    return address
+
+
+def valid_checkout_domain(value):
+    """A bare hostname, no scheme or path, that the hosted page can be served from."""
+    domain = str(value or "").strip().strip("/").lower()
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", domain):
+        return ""
+    return domain
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -827,6 +862,70 @@ def verify_nowpayments_signature(raw_body, signature, secret):
 
 NOWPAYMENTS_FAILED_STATUSES = {"failed", "expired", "refunded", "canceled", "cancelled"}
 NOWPAYMENTS_PAID_STATUSES = {"finished", "confirmed"}
+
+
+def _der_read(data, offset):
+    """Read one DER TLV. Returns (tag, value, next_offset)."""
+    tag = data[offset]
+    length = data[offset + 1]
+    offset += 2
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(data[offset:offset + count], "big")
+        offset += count
+    return tag, data[offset:offset + length], offset + length
+
+
+def _rsa_public_key_from_pem(pem):
+    """Extract (modulus, exponent) from a PEM SubjectPublicKeyInfo RSA key."""
+    body = "".join(line for line in pem.strip().splitlines() if not line.startswith("-----"))
+    der = base64.b64decode(body, validate=True)
+    tag, spki, _ = _der_read(der, 0)
+    if tag != 0x30:
+        raise ValueError("Public key is not a DER sequence.")
+    tag, algorithm, offset = _der_read(spki, 0)
+    if tag != 0x30:
+        raise ValueError("Public key has no algorithm identifier.")
+    tag, bit_string, _ = _der_read(spki, offset)
+    if tag != 0x03 or not bit_string or bit_string[0] != 0:
+        raise ValueError("Public key has no usable bit string.")
+    tag, rsa_key, _ = _der_read(bit_string, 1)
+    if tag != 0x30:
+        raise ValueError("Public key is not an RSA key.")
+    tag, modulus, offset = _der_read(rsa_key, 0)
+    if tag != 0x02:
+        raise ValueError("Public key has no modulus.")
+    tag, exponent, _ = _der_read(rsa_key, offset)
+    if tag != 0x02:
+        raise ValueError("Public key has no exponent.")
+    return int.from_bytes(modulus, "big"), int.from_bytes(exponent, "big")
+
+
+# DER-encoded DigestInfo prefix for SHA-256 (RFC 8017 section 9.2, note 1).
+_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def verify_paygate_signature(signed_url, signature_b64, public_key_pem):
+    """Verify a PayGate callback: RSA-2048/SHA-256, PKCS#1 v1.5, base64 signature.
+
+    `signed_url` must be the registered callback URL plus the raw query string
+    exactly as it arrived; rebuilding it from parsed parameters breaks the
+    signature. Fails closed on anything unexpected.
+    """
+    if not public_key_pem or not isinstance(signature_b64, str) or not signature_b64:
+        return False
+    try:
+        signature = base64.b64decode(signature_b64, validate=True)
+        modulus, exponent = _rsa_public_key_from_pem(public_key_pem)
+    except (ValueError, binascii.Error):
+        return False
+    size = (modulus.bit_length() + 7) // 8
+    if len(signature) != size:
+        return False
+    encoded = pow(int.from_bytes(signature, "big"), exponent, modulus).to_bytes(size, "big")
+    digest = hashlib.sha256(signed_url.encode("utf-8")).digest()
+    expected = b"\x00\x01" + b"\xff" * (size - len(digest) - len(_SHA256_DIGEST_INFO) - 3) + b"\x00"
+    return hmac.compare_digest(encoded, expected + _SHA256_DIGEST_INFO + digest)
 
 
 def apply_nowpayments_event(event):
@@ -985,10 +1084,103 @@ def nowpayments_configured():
     )
 
 
+def paygate_configured():
+    return bool(
+        valid_public_url(PAYGATE_API_URL, allowed_schemes=("https",))
+        and valid_checkout_domain(PAYGATE_CHECKOUT_DOMAIN)
+        and valid_evm_address(PAYGATE_PAYOUT_ADDRESS)
+        and valid_public_url(PAYGATE_CALLBACK_BASE, allowed_schemes=("https",))
+        and PAYGATE_CALLBACK_PUBLIC_KEY
+    )
+
+
 def enabled_payment_rails():
     """Rails that are both switched on and fully configured."""
-    available = {"btcpay": btcpay_configured(), "nowpayments": nowpayments_configured()}
+    available = {
+        "btcpay": btcpay_configured(),
+        "nowpayments": nowpayments_configured(),
+        "paygate": paygate_configured(),
+    }
     return [rail for rail in PAYMENT_RAILS if available.get(rail)]
+
+
+def create_paygate_checkout(order_id, plan, email):
+    """Mint a one-shot PayGate receiving address and return the hosted checkout URL.
+
+    PayGate requires a unique callback per order, so the order id is the unique
+    GET parameter. The returned `address_in` is encrypted and single-use.
+    """
+    callback = f"{PAYGATE_CALLBACK_BASE}?order={quote(order_id, safe='')}"
+    wallet_url = f"{PAYGATE_API_URL}/control/wallet.php?" + urllib.parse.urlencode({
+        "address": PAYGATE_PAYOUT_ADDRESS,
+        "callback": callback,
+    })
+    with urllib.request.urlopen(wallet_url, timeout=20) as response:
+        wallet = json.loads(response.read(65536))
+    address_in = str(wallet.get("address_in") or "").strip() if isinstance(wallet, dict) else ""
+    if not address_in:
+        raise ValueError("PayGate did not return a receiving address.")
+    checkout = f"https://{PAYGATE_CHECKOUT_DOMAIN}/pay.php?" + urllib.parse.urlencode({
+        "address": address_in,
+        "amount": f"{Decimal(str(plan['usd_amount'])):.2f}",
+        "email": email,
+        "currency": PAYGATE_INVOICE_CURRENCY,
+        "domain": PAYGATE_CHECKOUT_DOMAIN,
+    })
+    return address_in, checkout
+
+
+def apply_paygate_event(params):
+    """Handle a verified PayGate callback. Returns an outcome string.
+
+    `params` is the decoded query string. PayGate repeats a callback until it is
+    answered, so processing is keyed on the on-chain `txid_in`.
+    """
+    order_id = str(params.get("order") or "").strip()
+    txid_in = str(params.get("txid_in") or "").strip()
+    coin = str(params.get("coin") or "").strip().lower()
+    if not order_id or not txid_in:
+        raise ValueError("Callback is missing its order or transaction reference.")
+    if coin and coin not in PAYGATE_PAYOUT_COINS:
+        raise ValueError("Callback settled in an unexpected coin.")
+
+    with closing(connect_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM paygate_events WHERE txid_in = ?", (txid_in,)).fetchone():
+            return "duplicate"
+        order = db.execute(
+            "SELECT * FROM payment_orders WHERE id = ? AND provider = 'paygate'",
+            (order_id,),
+        ).fetchone()
+        if not order:
+            raise ValueError("Callback references an unknown payment order.")
+        db.execute(
+            "INSERT INTO paygate_events (txid_in, order_id, coin, received_at) VALUES (?, ?, ?, ?)",
+            (txid_in, order_id, coin, now_iso()),
+        )
+        if order["status"] == "completed":
+            return "duplicate"
+
+        try:
+            paid_amount = Decimal(str(params.get("value_coin")))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Callback amount is invalid.") from None
+        if not paid_amount.is_finite() or paid_amount <= 0:
+            raise ValueError("Callback amount is invalid.")
+        # The provider takes its cut before forwarding, so the settled amount is
+        # always below the order total. Only a shortfall beyond the fee stack is
+        # treated as underpayment.
+        if paid_amount < Decimal(str(order["amount"])) * PAYGATE_MIN_SETTLEMENT:
+            raise ValueError("Callback amount is below the accepted settlement floor.")
+
+        _grant_subscription(db, order, order_id, txid_in)
+    return "processed"
+
+
+PAYGATE_PAYOUT_COINS = {"polygon_usdc", "polygon_usdt"}
+# Fraction of the order total that must still arrive after provider and platform
+# fees. The worst provider on the list takes 5%, so 0.90 leaves headroom.
+PAYGATE_MIN_SETTLEMENT = Decimal("0.90")
 
 
 def create_btcpay_invoice(order_id, plan_key, plan, redirect_url):
@@ -1157,6 +1349,12 @@ def initialize_db():
                 order_id TEXT NOT NULL,
                 received_at TEXT NOT NULL,
                 PRIMARY KEY (invoice_id, event)
+            );
+            CREATE TABLE IF NOT EXISTS paygate_events (
+                txid_in TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                coin TEXT NOT NULL,
+                received_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS referrals (
                 referred_id INTEGER PRIMARY KEY REFERENCES users(id),
@@ -2578,7 +2776,7 @@ def verified_vod_shelf(db, content_type, page_size, page, genre=""):
 
 def vod_catalog_shelf(kind, limit, page, genre, row_id, title, sort):
     """Live Cinemeta shelf. Records are persisted so cards are playable."""
-    loader = vod_catalog.trending if row_id == "trending" else vod_catalog.new_releases
+    loader = vod_catalog.trending if row_id == "popular" else vod_catalog.new_releases
     try:
         records = loader(kind, limit, page, genre)
     except Exception:
@@ -3075,13 +3273,13 @@ def fetch_catalog_page(
             phrase = "%" + cleaned[:160] + "%"
             clauses.append("(title LIKE ? OR category LIKE ?)")
             params.extend([phrase, phrase])
-    if country and country not in ("All countries", "", "All"):
+    if country and country not in ("All countries", "", "All") and not query:
         if country == "Unassigned":
             clauses.append("(country IS NULL OR country = '')")
         else:
             clauses.append("country = ?")
             params.append(country)
-    if category and category not in ("All", "", "All categories", "Unclassified"):
+    if category and category not in ("All", "", "All categories", "Unclassified") and not query:
         if content_type == "movie" and category in MOVIE_GENRE_FILTERS:
             like = "%" + category + "%"
             clauses.append("(category LIKE ? OR genres_json LIKE ?)")
@@ -3114,23 +3312,35 @@ def fetch_catalog_page(
     if prefer and prefer not in ("All countries", "All") and (live_tv_only or radio_only):
         order_sql = "CASE WHEN country = ? THEN 0 WHEN country IS NULL OR country = '' THEN 2 ELSE 1 END, country, title"
         order_params = [prefer]
-    if query and content_type in ("movie", "series") and not radio_only and not live_tv_only:
-        famous = famous_search.famous_titles(query, content_type)
+    if query:
+        # Search always returns the five most accurate, most famous matches and
+        # ignores the genre/country filters the browse grid is using.
+        famous = famous_search.famous_titles(query, content_type) if content_type in ("movie", "series") else []
         raw_rows = db.execute(
             f"SELECT * FROM content{where} ORDER BY {order_sql} LIMIT 400",
             params + order_params,
         ).fetchall()
+        q = query.casefold().strip()
         scored = []
         for row in raw_rows:
-            fame = famous_search.fame_score(row["title"], famous)
             title = str(row["title"] or "").casefold()
-            q = query.casefold()
-            exact = 200 if title == q else 80 if title.startswith(q) else 0
-            scored.append((fame + exact, row))
+            if q and q not in title:
+                continue
+            fame = famous_search.fame_score(row["title"], famous) if famous else 0
+            if title == q:
+                accuracy = 400
+            elif title.startswith(q):
+                accuracy = 200
+            elif re.search(r"\b" + re.escape(q), title):
+                accuracy = 120
+            else:
+                accuracy = 40
+            rating = float(row["imdb_rating"] or row["tmdb_rating"] or 0)
+            scored.append((accuracy + fame + rating * 4 - len(title) * 0.2, row))
         scored.sort(key=lambda item: (-item[0], item[1]["title"]))
-        ranked = [row for _score, row in scored][:30]
+        ranked = [row for _score, row in scored][:SEARCH_RESULT_LIMIT]
         total = len(ranked)
-        rows = ranked[page_offset:page_offset + min(page_size, 30)]
+        rows = ranked[page_offset:page_offset + min(page_size, SEARCH_RESULT_LIMIT)]
         return total, rows
     if curated and content_type in ("movie", "series") and not query:
         newer = where + " AND release_year >= 2000"
@@ -4956,6 +5166,33 @@ class OvaraHandler(BaseHTTPRequestHandler):
             return origin
         return None
 
+    def send_text(self, status, body):
+        payload = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.write_response(payload)
+
+    def _handle_paygate_callback(self):
+        """PayGate sends a signed GET and repeats it until answered `ok`."""
+        if not PAYGATE_CALLBACK_PUBLIC_KEY:
+            return self.send_text(503, "not configured")
+        parsed = urlparse(self.path)
+        raw_query = parsed.query
+        signed = f"{PAYGATE_CALLBACK_BASE}?{raw_query}" if raw_query else PAYGATE_CALLBACK_BASE
+        signature = self.headers.get("X-PayGate-Signature", "")
+        if not verify_paygate_signature(signed, signature, PAYGATE_CALLBACK_PUBLIC_KEY):
+            return self.send_text(403, "bad signature")
+        params = {key: values[0] for key, values in urllib.parse.parse_qs(raw_query).items()}
+        try:
+            apply_paygate_event(params)
+        except ValueError as error:
+            # A 4xx makes PayGate retry, so a transient mismatch is not lost.
+            return self.send_text(400, str(error))
+        return self.send_text(200, "ok")
+
     def send_json(self, status, payload, headers=None):
         body = json.dumps(payload).encode()
         self.send_response(status)
@@ -5075,6 +5312,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
 
     def _route_get(self):
         path, catalog_query = self._api_path_and_query(self.path)
+        if path == "/api/webhooks/paygate":
+            return self._handle_paygate_callback()
         if path == "/api/health":
             return self.send_json(200, {"status": "ok", "prototype": True})
         if path.startswith("/api/artwork/"):
@@ -5193,12 +5432,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 with closing(connect_db(timeout=8)) as db:
                     verified_items = verified_vod_shelf(db, kind, page_size, page, genre)
                 trending_row = vod_catalog_shelf(
-                    kind, page_size, page, genre, "trending", "Trending now",
-                    "Most watched right now",
+                    kind, page_size, page, genre, "popular", "Popular",
+                    "Top of the top worldwide",
                 )
                 new_row = vod_catalog_shelf(
-                    kind, page_size, page, genre, "new", "New releases",
-                    "Freshly added this year",
+                    kind, page_size, page, genre, "new", "New",
+                    "Booming right now",
                 )
                 rows = [new_row, trending_row]
                 if verified_items:
@@ -6242,6 +6481,58 @@ class OvaraHandler(BaseHTTPRequestHandler):
                        SET status = 'pending', provider_link_id = ?, checkout_url = ?
                        WHERE id = ?""",
                     (invoice_id, checkout, order_id),
+                )
+            return self.send_json(200, {"ok": True, "order_id": order_id, "checkout_url": checkout})
+
+        if path == "/api/payments/paygate/checkout":
+            user = self.require_user()
+            if not user:
+                return
+            plan_key = data.get("plan")
+            plan = PLANS.get(plan_key) if isinstance(plan_key, str) else None
+            if not plan:
+                return self.send_json(400, {"error": "Choose a valid subscription plan."})
+            if not paygate_configured() or "paygate" not in PAYMENT_RAILS:
+                return self.send_json(503, {
+                    "error": "Card payments are not configured. Set the PayGate endpoint, checkout domain, payout address and callback key on the server."
+                })
+            order_id = secrets.token_urlsafe(24)
+            with closing(connect_db()) as db, db:
+                db.execute(
+                    """INSERT INTO payment_orders
+                       (id, user_id, plan_key, amount, currency, status, provider, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'creating', 'paygate', ?)""",
+                    (order_id, user["id"], plan_key, plan["usd_amount"], PAYGATE_INVOICE_CURRENCY, now_iso()),
+                )
+            try:
+                address_in, checkout = create_paygate_checkout(order_id, plan, user["email"])
+            except urllib.error.HTTPError as error:
+                status = "creation_unknown" if error.code >= 500 else "failed"
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = ? WHERE id = ?", (status, order_id))
+                if status == "creation_unknown":
+                    return self.send_json(502, {
+                        "error": "PayGate did not confirm checkout creation. Check the PayGate dashboard before retrying."
+                    })
+                return self.send_json(502, {"error": "PayGate rejected checkout creation. Check the server configuration."})
+            except (urllib.error.URLError, TimeoutError, OSError):
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
+                return self.send_json(502, {
+                    "error": "PayGate did not confirm checkout creation. Check the PayGate dashboard before retrying."
+                })
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                with closing(connect_db()) as db, db:
+                    db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
+                return self.send_json(502, {
+                    "error": "PayGate returned an unreadable response. Check its dashboard before retrying."
+                })
+            with closing(connect_db()) as db, db:
+                db.execute(
+                    """UPDATE payment_orders
+                       SET status = 'pending', provider_link_id = ?, checkout_url = ?
+                       WHERE id = ?""",
+                    (address_in, checkout, order_id),
                 )
             return self.send_json(200, {"ok": True, "order_id": order_id, "checkout_url": checkout})
 

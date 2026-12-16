@@ -154,14 +154,17 @@ Regardless of choice:
 
 ## 7. Layer 6 — Payments
 
-NardoPay is gone. The card front is now **NOWPayments**: non-custodial, card + Apple Pay + Google Pay, auto-converted and settled as BTC to our own wallet. Every invoice carries our own `payout_address`, so the coins never rest in a NOWPayments balance. It is still a third party in the path, so treat it as a convenience rail, not the core — but it no longer holds funds for us, which removes the freeze risk that mattered.
+NardoPay is gone. The card front is now **PayGate.to**: no account, no signup, no KYB, no API key. Cards, Apple Pay, Google Pay, PayPal, Cash App and bank transfer are all offered, and every payment settles as USDC on Polygon straight to our own `0x` wallet — PayGate never holds a balance for us. It is still a third party in the path, so treat it as a convenience rail, not the core, but there is no account to freeze and no company paperwork to file.
+
+The checkout is served on `pay.ovaraplus.com`, our own subdomain, proxied to the PayGate endpoint, so the payer never sees `paygate.to`. Card payouts arrive as USDC, not BTC; the $2 weekly plan is below the Polygon→BTC swap minimum, so small payments accumulate and are swapped in batches.
 
 Add, in this order:
 
 1. **BTCPay Server**, self-hosted. Direct BTC + Lightning + XMR. No custodian, no KYC, keys local. This is the rail that cannot be frozen. With one VPS it runs on the same box — acceptable, because BTCPay holds keys, not funds, and the wallet is a watch-only xpub with signing on your own device.
 2. **Sweep** to cold storage on a schedule. Never let a balance sit on a hot wallet.
 3. **Fresh receive address per order.** No address reuse — reuse is what makes chain analysis cheap.
-4. **NOWPayments** stays for customers who only have a card. Its KYB and its on-ramp partner are the remaining leak; the settlement is not.
+4. **PayGate.to** stays for customers who only have a card. Some of its providers may still ask the payer for a quick ID check; that is the payer's KYC, not ours, and it is unavoidable on any card rail.
+5. **NOWPayments** stays in the code as a dormant second card rail, off by default. It needs an account and KYB, so it is only worth switching on if PayGate ever fails.
 
 ---
 

@@ -81,3 +81,16 @@ by the provider. No Google account is involved.
 
 - Ask InterServer for a forward-confirmed PTR on `162.35.117.56`.
 - Consider DNSSEC at Namecheap once the records settle.
+
+## 5. Checkout subdomain
+
+| Type | Host | Value | TTL |
+|------|------|-------|-----|
+| A | `pay` | `162.35.117.56` | Automatic |
+
+`pay.ovaraplus.com` is the hosted card checkout. It is an A record to this VPS and
+an nginx vhost (`/etc/nginx/sites-available/pay.ovaraplus.com`) that proxies to the
+dedicated PayGate endpoint, so the payer never sees `paygate.to`. Its certificate is
+issued by certbot webroot and renews on the same schedule as the apex.
+
+Added 2026-12-16 and verified resolving on the authoritative nameservers.

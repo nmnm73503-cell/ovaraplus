@@ -30,9 +30,12 @@
             <feGaussianBlur stdDeviation="4" result="blur"/>
             <feComposite in="SourceGraphic" in2="blur" operator="over"/>
           </filter>
+          <mask id="intro-reveal" maskUnits="userSpaceOnUse" x="0" y="0" width="620" height="180">
+            <rect class="m-reveal" x="16" y="0" width="604" height="180" fill="#fff"/>
+          </mask>
         </defs>
         <g class="m-frame">
-          <g class="m-letters" stroke="url(#intro-letters)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" filter="url(#intro-glow)">
+          <g class="m-letters" mask="url(#intro-reveal)" stroke="url(#intro-letters)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" filter="url(#intro-glow)">
             <path class="m-l m-v" d="M137 24l42 86 42-86"/>
             <path class="m-l m-a1" d="M232 110l41-86 41 86m-65-32h48"/>
             <path class="m-l m-r" d="M338 110V24h42c31 0 31 44 0 44h-42m35 0 44 42"/>
@@ -112,12 +115,13 @@
           <section class="browse-home hidden" id="recommendations-section" aria-label="New and trending movie and series picks">
             <div class="browse-places">
               <button type="button" class="small-button" data-shelf-jump="new">New</button>
-              <button type="button" class="small-button" data-shelf-jump="trending">Trending</button>
+              <button type="button" class="small-button" data-shelf-jump="popular">Popular</button>
               <button type="button" class="small-button" data-shelf-jump="grid">Full library</button>
             </div>
             <div class="browse-hero hidden" id="browse-hero"></div>
             <div id="browse-rows"></div>
           </section>
+          <section class="mylist-rows hidden" id="mylist-rows" aria-label="Your activity"></section>
           <section class="title-stage hidden" id="title-stage" aria-label="Title">
             <div class="title-stage-top">
               <img id="title-stage-poster" alt="" class="hidden">

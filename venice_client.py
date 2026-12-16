@@ -1,14 +1,23 @@
-"""Venice AI OpenAI-compatible client helpers for Ovara+."""
+"""Venice AI client helpers for Ovara+ (stdlib only, no SDK dependency).
+
+Talks to the OpenAI-compatible /chat/completions endpoint over urllib so the
+same code runs on the host and inside the slim container.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_BASE_URL = "https://api.venice.ai/api/v1"
-DEFAULT_MODEL = "zai-org-glm-5-2"
+# Cheapest tier that still has vision + response schema + 1M context.
+DEFAULT_MODEL = "glm-5-3-flash-uncensored"
+RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -39,31 +48,92 @@ def venice_settings() -> dict[str, str]:
     }
 
 
-def get_venice_client():
-    """Return an OpenAI SDK client pointed at Venice."""
+def _post(path: str, payload: dict, *, api_key: str, base_url: str, timeout: int = 120) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"{base_url}{path}",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
     try:
-        from openai import OpenAI
-    except ImportError as error:
-        raise ImportError("Install the OpenAI SDK: pip install openai") from error
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:400]
+        if error.code == 401:
+            raise RuntimeError(
+                "401 from Venice - VENICE_API_KEY is invalid or revoked. "
+                "Get a fresh key at https://venice.ai/settings/api"
+            ) from error
+        raise RuntimeError(f"HTTP {error.code} from Venice: {detail}") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Cannot reach Venice at {base_url}: {error.reason}") from error
 
+
+def chat_completion(
+    prompt: str,
+    *,
+    system: str = "You are a helpful assistant.",
+    model: str | None = None,
+    temperature: float = 0.2,
+    max_tokens: int = 256,
+    retries: int = 3,
+) -> str:
+    """Single-turn completion. Retries transient failures with backoff."""
     settings = venice_settings()
-    return OpenAI(api_key=settings["api_key"], base_url=settings["base_url"]), settings["model"]
-
-
-def chat_completion(prompt: str, *, system: str = "You are a helpful assistant.") -> str:
-    """Small /chat/completions helper used for smoke tests and app integration."""
-    client, model = get_venice_client()
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
+    payload = {
+        "model": model or settings["model"],
+        "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ],
-        temperature=0.2,
-        max_tokens=256,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            data = _post(
+                "/chat/completions",
+                payload,
+                api_key=settings["api_key"],
+                base_url=settings["base_url"],
+            )
+            return (data["choices"][0]["message"].get("content") or "").strip()
+        except RuntimeError as error:
+            last = error
+            if "401" in str(error) or attempt == retries - 1:
+                raise
+            time.sleep(2**attempt)
+    raise last or RuntimeError("Venice request failed")
+
+
+def chat_messages(
+    messages: list[dict],
+    *,
+    model: str | None = None,
+    temperature: float = 0.4,
+    max_tokens: int = 1024,
+) -> str:
+    """Multi-turn completion for the REPL; caller owns the history list."""
+    settings = venice_settings()
+    data = _post(
+        "/chat/completions",
+        {
+            "model": model or settings["model"],
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        },
+        api_key=settings["api_key"],
+        base_url=settings["base_url"],
     )
-    choice = response.choices[0].message
-    return (choice.content or "").strip()
+    return (data["choices"][0]["message"].get("content") or "").strip()
 
 
 if __name__ == "__main__":
