@@ -79,7 +79,7 @@ class BTCPayTests(unittest.TestCase):
                     amount INTEGER NOT NULL,
                     currency TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    provider TEXT NOT NULL DEFAULT 'nardopay',
+                    provider TEXT NOT NULL DEFAULT 'nowpayments',
                     provider_link_id TEXT,
                     checkout_url TEXT,
                     provider_transaction_id TEXT,
@@ -160,9 +160,9 @@ class BTCPayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing an invoice id"):
             app.apply_btcpay_event({"type": "InvoiceSettled"})
 
-    def test_nardopay_order_is_not_matched_by_btcpay_webhook(self):
+    def test_card_order_is_not_matched_by_btcpay_webhook(self):
         with closing(app.connect_db()) as db, db:
-            db.execute("UPDATE payment_orders SET provider = 'nardopay' WHERE id = 'order-btc'")
+            db.execute("UPDATE payment_orders SET provider = 'nowpayments' WHERE id = 'order-btc'")
         with self.assertRaisesRegex(ValueError, "unknown payment order"):
             app.apply_btcpay_event({"type": "InvoiceSettled", "invoiceId": "inv-1"})
 
@@ -298,7 +298,7 @@ class BTCPayTests(unittest.TestCase):
                 BTCPAY_STORE_ID="test-store",
                 BTCPAY_API_KEY="test-api-key",
                 BTCPAY_WEBHOOK_SECRET="test-signing-secret",
-                PAYMENT_RAILS=["nardopay"],
+                PAYMENT_RAILS=["nowpayments"],
             ), mock.patch.object(app, "SESSIONS", {"test-session": (1, time.time() + 60)}):
                 client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
                 client.request(
@@ -322,19 +322,19 @@ class BTCPayTests(unittest.TestCase):
             BTCPAY_STORE_ID="store",
             BTCPAY_API_KEY="key",
             BTCPAY_WEBHOOK_SECRET="secret",
-            NARDOPAY_API_KEY="YOUR_API_KEY_HERE",
-            NARDOPAY_WEBHOOK_SECRET="YOUR_WEBHOOK_SIGNING_SECRET_HERE",
-            PAYMENT_RAILS=["btcpay", "nardopay"],
+            NOWPAYMENTS_API_KEY="YOUR_API_KEY_HERE",
+            NOWPAYMENTS_IPN_SECRET="YOUR_IPN_SECRET_HERE",
+            PAYMENT_RAILS=["btcpay", "nowpayments"],
         ):
             self.assertEqual(app.enabled_payment_rails(), ["btcpay"])
         with mock.patch.multiple(
             app,
             BTCPAY_URL="",
-            NARDOPAY_API_KEY="key",
-            NARDOPAY_WEBHOOK_SECRET="secret",
-            PAYMENT_RAILS=["btcpay", "nardopay"],
+            NOWPAYMENTS_API_KEY="key",
+            NOWPAYMENTS_IPN_SECRET="secret",
+            PAYMENT_RAILS=["btcpay", "nowpayments"],
         ):
-            self.assertEqual(app.enabled_payment_rails(), ["nardopay"])
+            self.assertEqual(app.enabled_payment_rails(), ["nowpayments"])
 
     def test_webhook_from_other_store_is_rejected(self):
         with mock.patch.object(app, "BTCPAY_STORE_ID", "our-store"):

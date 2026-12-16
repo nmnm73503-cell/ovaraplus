@@ -15,15 +15,24 @@ from unittest import mock
 import app
 
 
-class NardoPayTests(unittest.TestCase):
-    def test_signature_verification_uses_exact_raw_body(self):
-        body = b'{"event":"payment.completed"}'
-        secret = "test-webhook-secret"
-        signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+def sign(body, secret):
+    """Reproduce the NOWPayments IPN signature: HMAC-SHA512 over sorted-key JSON."""
+    canonical = json.dumps(json.loads(body), sort_keys=True, separators=(",", ":"))
+    return hmac.new(secret.encode(), canonical.encode(), hashlib.sha512).hexdigest()
 
-        self.assertTrue(app.verify_nardopay_signature(body, signature, secret))
-        self.assertFalse(app.verify_nardopay_signature(body + b" ", signature, secret))
-        self.assertFalse(app.verify_nardopay_signature(body, "invalid", secret))
+
+class NowPaymentsTests(unittest.TestCase):
+    def test_signature_verification_uses_sorted_key_canonical_json(self):
+        secret = "test-ipn-secret"
+        body = b'{"payment_status":"finished","order_id":"order-123","payment_id":42}'
+        signature = sign(body, secret)
+
+        self.assertTrue(app.verify_nowpayments_signature(body, signature, secret))
+        # Key order in the raw body must not matter.
+        reordered = b'{"order_id":"order-123","payment_id":42,"payment_status":"finished"}'
+        self.assertTrue(app.verify_nowpayments_signature(reordered, signature, secret))
+        self.assertFalse(app.verify_nowpayments_signature(body, "invalid", secret))
+        self.assertFalse(app.verify_nowpayments_signature(body, signature, "wrong-secret"))
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -51,18 +60,19 @@ class NardoPayTests(unittest.TestCase):
                     amount INTEGER NOT NULL,
                     currency TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'nowpayments',
                     provider_link_id TEXT,
                     checkout_url TEXT,
                     provider_transaction_id TEXT,
                     created_at TEXT NOT NULL,
                     paid_at TEXT
                 );
-                CREATE TABLE nardopay_events (
-                    transaction_id TEXT NOT NULL,
-                    event TEXT NOT NULL,
+                CREATE TABLE nowpayments_events (
+                    payment_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
                     order_id TEXT NOT NULL,
                     received_at TEXT NOT NULL,
-                    PRIMARY KEY (transaction_id, event)
+                    PRIMARY KEY (payment_id, status)
                 );
                 CREATE TABLE referrals (
                     referred_id INTEGER PRIMARY KEY,
@@ -74,7 +84,7 @@ class NardoPayTests(unittest.TestCase):
                 INSERT INTO users (id, email, role) VALUES (1, 'subscriber@example.test', 'subscriber');
                 INSERT INTO payment_orders
                     (id, user_id, plan_key, amount, currency, status, created_at)
-                    VALUES ('order-123', 1, 'weekly', 2999, 'TZS', 'pending', '2025-01-01T00:00:00+00:00');
+                    VALUES ('order-123', 1, 'weekly', 2.0, 'USD', 'pending', '2025-01-01T00:00:00+00:00');
                 """
             )
 
@@ -82,18 +92,17 @@ class NardoPayTests(unittest.TestCase):
         self.database_patch.stop()
         self.temp_dir.cleanup()
 
-    def test_completed_payment_activates_once(self):
+    def test_finished_payment_activates_once(self):
         event = {
-            "event": "payment.completed",
-            "transaction_id": "txn-123",
-            "amount": 2999,
-            "currency": "TZS",
-            "status": "completed",
-            "metadata": {"order_id": "order-123"},
+            "payment_id": 42,
+            "payment_status": "finished",
+            "price_amount": 2.0,
+            "price_currency": "usd",
+            "order_id": "order-123",
         }
 
-        self.assertEqual(app.apply_nardopay_event(event), "processed")
-        self.assertEqual(app.apply_nardopay_event(event), "duplicate")
+        self.assertEqual(app.apply_nowpayments_event(event), "processed")
+        self.assertEqual(app.apply_nowpayments_event(event), "duplicate")
         with closing(app.connect_db()) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 1)
             self.assertEqual(
@@ -103,16 +112,15 @@ class NardoPayTests(unittest.TestCase):
 
     def test_amount_mismatch_does_not_activate_subscription(self):
         event = {
-            "event": "payment.completed",
-            "transaction_id": "txn-wrong-amount",
-            "amount": 2998,
-            "currency": "TZS",
-            "status": "completed",
-            "metadata": {"order_id": "order-123"},
+            "payment_id": 43,
+            "payment_status": "finished",
+            "price_amount": 1.5,
+            "price_currency": "usd",
+            "order_id": "order-123",
         }
 
         with self.assertRaisesRegex(ValueError, "amount does not match"):
-            app.apply_nardopay_event(event)
+            app.apply_nowpayments_event(event)
         with closing(app.connect_db()) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 0)
             self.assertEqual(
@@ -120,46 +128,73 @@ class NardoPayTests(unittest.TestCase):
                 "pending",
             )
 
-    def test_unconfirmed_event_does_not_block_later_completed_event(self):
-        event = {
-            "event": "payment.completed", "transaction_id": "txn-pending", "amount": 2999,
-            "currency": "TZS", "status": "pending", "metadata": {"order_id": "order-123"},
-        }
-        with self.assertRaisesRegex(ValueError, "not been confirmed"):
-            app.apply_nardopay_event(event)
-        event["status"] = "completed"
-        self.assertEqual(app.apply_nardopay_event(event), "processed")
-        with closing(app.connect_db()) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 1)
-
     def test_currency_mismatch_does_not_activate_subscription(self):
         event = {
-            "event": "payment.completed",
-            "transaction_id": "txn-wrong-currency",
-            "amount": 2999,
-            "currency": "USD",
-            "status": "completed",
-            "metadata": {"order_id": "order-123"},
+            "payment_id": 44,
+            "payment_status": "finished",
+            "price_amount": 2.0,
+            "price_currency": "tzs",
+            "order_id": "order-123",
         }
 
         with self.assertRaisesRegex(ValueError, "currency does not match"):
-            app.apply_nardopay_event(event)
+            app.apply_nowpayments_event(event)
         with closing(app.connect_db()) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 0)
+
+    def test_waiting_status_marks_processing_then_finished_grants(self):
+        waiting = {
+            "payment_id": 45,
+            "payment_status": "waiting",
+            "price_amount": 2.0,
+            "price_currency": "usd",
+            "order_id": "order-123",
+        }
+        self.assertEqual(app.apply_nowpayments_event(waiting), "recorded")
+        with closing(app.connect_db()) as db:
             self.assertEqual(
                 db.execute("SELECT status FROM payment_orders WHERE id = 'order-123'").fetchone()[0],
-                "pending",
+                "processing",
+            )
+        finished = dict(waiting, payment_status="finished")
+        self.assertEqual(app.apply_nowpayments_event(finished), "processed")
+        with closing(app.connect_db()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 1)
+
+    def test_failed_status_marks_order_failed(self):
+        event = {
+            "payment_id": 46,
+            "payment_status": "expired",
+            "price_amount": 2.0,
+            "price_currency": "usd",
+            "order_id": "order-123",
+        }
+        self.assertEqual(app.apply_nowpayments_event(event), "recorded")
+        with closing(app.connect_db()) as db:
+            self.assertEqual(
+                db.execute("SELECT status FROM payment_orders WHERE id = 'order-123'").fetchone()[0],
+                "failed",
             )
 
+    def test_unknown_order_is_rejected(self):
+        event = {
+            "payment_id": 47,
+            "payment_status": "finished",
+            "price_amount": 2.0,
+            "price_currency": "usd",
+            "order_id": "nope",
+        }
+        with self.assertRaisesRegex(ValueError, "unknown payment order"):
+            app.apply_nowpayments_event(event)
+
     def test_signed_webhook_activates_each_duration_once(self):
-        test_plans = app.PLANS
-        secret = "test-webhook-secret"
+        secret = "test-ipn-secret"
         server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.OvaraHandler)
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         try:
-            with mock.patch.object(app, "NARDOPAY_WEBHOOK_SECRET", secret):
-                for plan_key, plan in test_plans.items():
+            with mock.patch.object(app, "NOWPAYMENTS_IPN_SECRET", secret):
+                for index, (plan_key, plan) in enumerate(app.PLANS.items()):
                     with self.subTest(plan=plan_key):
                         order_id = f"order-{plan_key}"
                         with closing(app.connect_db()) as db, db:
@@ -167,31 +202,30 @@ class NardoPayTests(unittest.TestCase):
                             db.execute(
                                 """INSERT INTO payment_orders
                                    (id, user_id, plan_key, amount, currency, status, created_at)
-                                   VALUES (?, 1, ?, ?, 'TZS', 'pending', ?)""",
-                                (order_id, plan_key, plan["checkout_amount"], app.now_iso()),
+                                   VALUES (?, 1, ?, ?, 'USD', 'pending', ?)""",
+                                (order_id, plan_key, plan["usd_amount"], app.now_iso()),
                             )
                         body = json.dumps({
-                            "event": "payment.completed",
-                            "transaction_id": f"txn-{plan_key}",
-                            "amount": plan["checkout_amount"],
-                            "currency": "TZS",
-                            "status": "completed",
-                            "metadata": {"order_id": order_id},
+                            "payment_id": 900 + index,
+                            "payment_status": "finished",
+                            "price_amount": plan["usd_amount"],
+                            "price_currency": "usd",
+                            "order_id": order_id,
                         }).encode()
-                        signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+                        signature = sign(body, secret)
 
                         def post_webhook(header_signature):
                             with closing(http.client.HTTPConnection(
                                 "127.0.0.1", server.server_port, timeout=5
                             )) as client:
-                                client.request("POST", "/api/webhooks/nardopay", body=body, headers={
+                                client.request("POST", "/api/webhooks/nowpayments", body=body, headers={
                                     "Content-Type": "application/json",
-                                    "X-NardoPay-Signature": header_signature,
+                                    "x-nowpayments-sig": header_signature,
                                 })
                                 response = client.getresponse()
                                 return response.status, json.loads(response.read())
 
-                        status, _ = post_webhook("0" * 64)
+                        status, _ = post_webhook("0" * 128)
                         self.assertEqual(status, 401)
                         with closing(app.connect_db()) as db:
                             self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 0)
@@ -238,6 +272,7 @@ class NardoPayTests(unittest.TestCase):
                 self.assertEqual(plan.get("days"), days)
                 self.assertEqual(plan.get("months"), months)
                 self.assertEqual(plan["currency"], "TZS")
+                self.assertGreater(plan["usd_amount"], 0)
         self.assertEqual(app.pricing.plan_prices("TZ")["plans"]["semiannual"]["display"], "30 000 TZS")
         self.assertTrue(all(row["semiannual"] == "30 000 TZS" and row["semiannual_seats"] == 4
                             for row in app.pricing.all_country_prices()))
@@ -248,22 +283,22 @@ class NardoPayTests(unittest.TestCase):
                 with closing(app.connect_db()) as db, db:
                     db.execute("DELETE FROM referrals")
                     db.execute("DELETE FROM subscriptions")
-                    db.execute("DELETE FROM nardopay_events")
+                    db.execute("DELETE FROM nowpayments_events")
                     db.execute("DELETE FROM payment_orders")
                     db.execute("INSERT OR IGNORE INTO users (id, email, role) VALUES (2, 'referrer@example.test', 'subscriber')")
                     db.execute("INSERT INTO referrals (referred_id, referrer_id) VALUES (1, 2)")
                     db.execute(
                         """INSERT INTO payment_orders (id, user_id, plan_key, amount, currency, status, created_at)
-                           VALUES ('ref-order', 1, ?, 3000, 'TZS', 'pending', ?)""",
+                           VALUES ('ref-order', 1, ?, 2.0, 'USD', 'pending', ?)""",
                         (plan_key, app.now_iso()),
                     )
                 event = {
-                    "event": "payment.completed", "transaction_id": "ref-txn",
-                    "amount": 3000, "currency": "TZS", "status": "completed",
-                    "metadata": {"order_id": "ref-order"},
+                    "payment_id": 500, "payment_status": "finished",
+                    "price_amount": 2.0, "price_currency": "usd",
+                    "order_id": "ref-order",
                 }
-                self.assertEqual(app.apply_nardopay_event(event), "processed")
-                self.assertEqual(app.apply_nardopay_event(event), "duplicate")
+                self.assertEqual(app.apply_nowpayments_event(event), "processed")
+                self.assertEqual(app.apply_nowpayments_event(event), "duplicate")
                 with closing(app.connect_db()) as db:
                     rows = db.execute("SELECT * FROM subscriptions ORDER BY user_id").fetchall()
                     self.assertEqual(len(rows), 2)
@@ -289,11 +324,11 @@ class NardoPayTests(unittest.TestCase):
                 (app.now_iso(), expiry.isoformat()),
             )
         event = {
-            "event": "payment.completed", "transaction_id": "first-txn",
-            "amount": 2999, "currency": "TZS", "status": "completed",
-            "metadata": {"order_id": "order-123"},
+            "payment_id": 600, "payment_status": "finished",
+            "price_amount": 2.0, "price_currency": "usd",
+            "order_id": "order-123",
         }
-        self.assertEqual(app.apply_nardopay_event(event), "processed")
+        self.assertEqual(app.apply_nowpayments_event(event), "processed")
         with closing(app.connect_db()) as db, db:
             self.assertEqual(
                 datetime.fromisoformat(db.execute("SELECT expires_at FROM subscriptions WHERE user_id = 2").fetchone()[0]),
@@ -301,11 +336,11 @@ class NardoPayTests(unittest.TestCase):
             )
             db.execute(
                 """INSERT INTO payment_orders (id, user_id, plan_key, amount, currency, status, created_at)
-                   VALUES ('second', 1, 'yearly', 3000, 'TZS', 'pending', ?)""",
+                   VALUES ('second', 1, 'yearly', 2.0, 'USD', 'pending', ?)""",
                 (app.now_iso(),),
             )
-        event.update(transaction_id="second-txn", amount=3000, metadata={"order_id": "second"})
-        self.assertEqual(app.apply_nardopay_event(event), "processed")
+        event.update(payment_id=601, order_id="second")
+        self.assertEqual(app.apply_nowpayments_event(event), "processed")
         with closing(app.connect_db()) as db:
             self.assertEqual(
                 datetime.fromisoformat(db.execute("SELECT expires_at FROM subscriptions WHERE user_id = 2").fetchone()[0]),
@@ -314,9 +349,8 @@ class NardoPayTests(unittest.TestCase):
 
     def test_checkout_creates_pending_order_and_redirect_url(self):
         response_body = json.dumps({
-            "success": True,
-            "link_id": "nardo-link-123",
-            "url": "https://nardopay.com/p/checkout-code?pay=1",
+            "id": "4522625843",
+            "invoice_url": "https://nowpayments.io/payment/?iid=4522625843",
         }).encode()
         provider_response = mock.MagicMock()
         provider_response.__enter__.return_value = provider_response
@@ -326,21 +360,21 @@ class NardoPayTests(unittest.TestCase):
         server_thread = threading.Thread(target=server.handle_request, daemon=True)
         server_thread.start()
         api_settings = {
-            "NARDOPAY_API_KEY": "test-api-key",
-            "NARDOPAY_WEBHOOK_SECRET": "test-signing-secret",
-            "NARDOPAY_WEBHOOK_URL": "https://billing.example.test/api/webhooks/nardopay",
-            "NARDOPAY_CREATE_PAYMENT_LINK_URL": (
-                "https://mczqwqsvumfsneoknlep.supabase.co/functions/v1/create-payment-link-api"
-            ),
+            "NOWPAYMENTS_API_KEY": "test-api-key",
+            "NOWPAYMENTS_IPN_SECRET": "test-ipn-secret",
+            "NOWPAYMENTS_API_URL": "https://api.nowpayments.io/v1",
+            "NOWPAYMENTS_INVOICE_CURRENCY": "USD",
+            "PAYMENT_RAILS": ["btcpay", "nowpayments"],
+            "PUBLIC_URL": "https://billing.example.test",
         }
         try:
             with mock.patch.multiple(app, **api_settings), \
                     mock.patch.object(app, "SESSIONS", {"test-session": (1, time.time() + 60)}), \
-                    mock.patch("app.urllib.request.urlopen", return_value=provider_response) as create_link:
+                    mock.patch("app.urllib.request.urlopen", return_value=provider_response) as create_invoice:
                 client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
                 client.request(
                     "POST",
-                    "/api/payments/nardopay/checkout",
+                    "/api/payments/nowpayments/checkout",
                     body=json.dumps({"plan": "weekly"}),
                     headers={"Cookie": "ovara_session=test-session", "Content-Type": "application/json"},
                 )
@@ -350,20 +384,27 @@ class NardoPayTests(unittest.TestCase):
                 server_thread.join(timeout=5)
 
             self.assertEqual(response.status, 200)
-            self.assertEqual(body["checkout_url"], "https://nardopay.com/p/checkout-code?pay=1")
-            provider_request = create_link.call_args.args[0]
-            self.assertEqual(provider_request.get_header("Authorization"), "Bearer test-api-key")
+            self.assertEqual(body["checkout_url"], "https://nowpayments.io/payment/?iid=4522625843")
+            provider_request = create_invoice.call_args.args[0]
+            self.assertEqual(provider_request.get_header("X-api-key"), "test-api-key")
+            self.assertEqual(provider_request.full_url, "https://api.nowpayments.io/v1/invoice")
             provider_payload = json.loads(provider_request.data)
-            self.assertEqual(provider_payload["amount"], app.PLANS["weekly"]["checkout_amount"])
-            self.assertEqual(provider_payload["currency"], "TZS")
-            self.assertEqual(provider_payload["link_type"], "payment")
-            self.assertEqual(provider_payload["metadata"]["order_id"], body["order_id"])
+            self.assertEqual(provider_payload["price_amount"], app.PLANS["weekly"]["usd_amount"])
+            self.assertEqual(provider_payload["price_currency"], "usd")
+            self.assertEqual(provider_payload["order_id"], body["order_id"])
+            self.assertEqual(
+                provider_payload["ipn_callback_url"],
+                "https://billing.example.test/api/webhooks/nowpayments",
+            )
             with closing(app.connect_db()) as db, db:
                 order = db.execute(
-                    "SELECT amount, currency, status, provider_link_id FROM payment_orders WHERE id = ?",
+                    "SELECT amount, currency, status, provider, provider_link_id FROM payment_orders WHERE id = ?",
                     (body["order_id"],),
                 ).fetchone()
-            self.assertEqual(tuple(order), (app.PLANS["weekly"]["checkout_amount"], "TZS", "pending", "nardo-link-123"))
+            self.assertEqual(
+                tuple(order),
+                (app.PLANS["weekly"]["usd_amount"], "USD", "pending", "nowpayments", "4522625843"),
+            )
         finally:
             server.server_close()
 

@@ -22,7 +22,7 @@ const state = {
   expiryNotified: false,
 };
 
-const RAIL_LABELS = { btcpay: "Bitcoin", nardopay: "Card" };
+const RAIL_LABELS = { btcpay: "Bitcoin", nowpayments: "Card" };
 
 const SEARCH_PLACEHOLDERS = {
   live: "Search live TV channels…",
@@ -2284,7 +2284,7 @@ function renderPlans(account = null) {
     const style = index === 1 ? "button-primary" : "button-quiet";
     const label = active ? "Renew" : "Choose plan";
     if (!rails.length) {
-      return `<button class="button ${style}" data-subscribe="${plan.key}" data-rail="nardopay">${label}<b>→</b></button>`;
+      return `<button class="button ${style}" data-subscribe="${plan.key}" data-rail="nowpayments">${label}<b>→</b></button>`;
     }
     return rails.map((rail) => `
       <button class="button ${style}" data-subscribe="${plan.key}" data-rail="${rail}">${label} · ${RAIL_LABELS[rail]}<b>→</b></button>`).join("");
@@ -2331,7 +2331,7 @@ function paintPriceBook() {
   const rowsHtml = Object.entries(plans).map(([key, plan]) => `
     <tr><td>${escapeHTML(plan.label)}</td><td>${Number(plan.amount).toLocaleString()} ${escapeHTML(plan.currency)}</td><td>${plan.seats} devices</td></tr>`).join("");
   host.innerHTML = `<h2>Subscription prices</h2>
-    <p>Estimated totals assume a 17% NardoPay fee; actual fees may vary by payment method. Check the final amount on NardoPay before paying. Charges are in TZS; the planned four-viewer limit is not yet enforced and renewal is manual.</p>
+    <p>Card totals are charged in USD and settle to our Bitcoin wallet; the Bitcoin rail is priced in TZS. Actual fees vary by payment method, so check the final amount on the checkout page before paying. Charges are in TZS; the planned four-viewer limit is not yet enforced and renewal is manual.</p>
     <div class="price-book-scroll"><table><thead><tr><th>Plan</th><th>Estimated total</th><th>Devices</th></tr></thead>
     <tbody>${rowsHtml}</tbody></table></div>`;
 }
@@ -2349,7 +2349,7 @@ async function loadAccount() {
   }
 }
 
-async function subscribe(plan, rail = "nardopay") {
+async function subscribe(plan, rail = "nowpayments") {
   if (!state.bootstrap.user) {
     showToast("Please sign in first.");
     return;

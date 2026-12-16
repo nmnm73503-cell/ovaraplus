@@ -1,13 +1,13 @@
-"""NardoPay subscription prices in the merchant account currency."""
+"""Subscription prices. TZS is the headline currency; USD is used for card checkout."""
 from __future__ import annotations
 
 from country_data import ISO_COUNTRY_NAMES
 
 SUBSCRIPTION_PLANS = {
-    "weekly": {"label": "Weekly", "amount": 3000, "checkout_amount": 2564.10, "currency": "TZS", "days": 7, "seats": 4},
-    "monthly": {"label": "Monthly", "amount": 10000, "checkout_amount": 8547.01, "currency": "TZS", "months": 1, "seats": 4},
-    "semiannual": {"label": "Six months", "amount": 30000, "checkout_amount": 25641.02, "currency": "TZS", "months": 6, "seats": 4},
-    "yearly": {"label": "Yearly", "amount": 60000, "checkout_amount": 51282.05, "currency": "TZS", "months": 12, "seats": 4},
+    "weekly": {"label": "Weekly", "amount": 3000, "checkout_amount": 2564.10, "usd_amount": 2.00, "currency": "TZS", "days": 7, "seats": 4},
+    "monthly": {"label": "Monthly", "amount": 10000, "checkout_amount": 8547.01, "usd_amount": 4.00, "currency": "TZS", "months": 1, "seats": 4},
+    "semiannual": {"label": "Six months", "amount": 30000, "checkout_amount": 25641.02, "usd_amount": 12.00, "currency": "TZS", "months": 6, "seats": 4},
+    "yearly": {"label": "Yearly", "amount": 60000, "checkout_amount": 51282.05, "usd_amount": 24.00, "currency": "TZS", "months": 12, "seats": 4},
 }
 
 

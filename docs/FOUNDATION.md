@@ -154,14 +154,14 @@ Regardless of choice:
 
 ## 7. Layer 6 — Payments
 
-NardoPay works and is live. Keep it as the card front. But it is a single custodian with a Tanzanian merchant account — if Tanzania is your jurisdiction, that is also the regulator most able to pressure you.
+NardoPay is gone. The card front is now **NOWPayments**: non-custodial, card + Apple Pay + Google Pay, auto-converted and settled as BTC to our own wallet. It is still a third party in the path, so treat it as a convenience rail, not the core — but it no longer holds a balance for us, which removes the freeze risk that mattered.
 
 Add, in this order:
 
 1. **BTCPay Server**, self-hosted. Direct BTC + Lightning + XMR. No custodian, no KYC, keys local. This is the rail that cannot be frozen. With one VPS it runs on the same box — acceptable, because BTCPay holds keys, not funds, and the wallet is a watch-only xpub with signing on your own device.
 2. **Sweep** to cold storage on a schedule. Never let a balance sit on a hot wallet.
 3. **Fresh receive address per order.** No address reuse — reuse is what makes chain analysis cheap.
-4. NardoPay stays for customers who only have a card. Its settlement is the leak; treat it as a convenience rail, not the core.
+4. **NOWPayments** stays for customers who only have a card. Its KYB and its on-ramp partner are the remaining leak; the settlement is not.
 
 ---
 
@@ -202,7 +202,7 @@ Ranked by likelihood, not severity.
 |---|---|---|---|
 | 1 | Registrar suspension / UDRP | High | Lock, privacy, prepay, fallback domains, canary |
 | 2 | Host DMCA suspension (US host) | **High** | Proxy-hide origin, onion mirror, rehearsed cold restore |
-| 3 | NardoPay freeze or exit | Medium | BTCPay as parallel rail |
+| 3 | Card processor freeze or exit | Medium | BTCPay as parallel rail |
 | 4 | DNS provider suspension | Medium | Self-hosted authoritative DNS |
 | 5 | Gmail lockout breaks signup/reset | Medium | Own-domain mail, TOTP for admin |
 | 6 | VPS compromise via SSH | Medium | Key-only, Tor-only admin, fail2ban |
@@ -242,6 +242,6 @@ Step 6 note: the code is written and tested, but it is inert until `OVARA_BTCPAY
 
 - Encryption spec — still owed by you
 - Jurisdiction and whether a registered entity is wanted
-- Whether NardoPay stays at all, or BTCPay becomes primary
+- Whether the card rail stays at all, or BTCPay becomes primary
 - Whether a second VPS is ever added (currently: no)
 - Which privacy mail provider, if any, replaces Gmail before global launch

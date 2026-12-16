@@ -91,13 +91,13 @@ def _load_dotenv():
 _load_dotenv()
 SESSION_SECONDS = 8 * 60 * 60
 REMEMBER_SESSION_SECONDS = 30 * 24 * 60 * 60
-NARDOPAY_API_KEY = os.environ.get("NARDOPAY_API_KEY", "").strip()
-NARDOPAY_CREATE_PAYMENT_LINK_URL = os.environ.get(
-    "NARDOPAY_CREATE_PAYMENT_LINK_URL",
-    "https://mczqwqsvumfsneoknlep.supabase.co/functions/v1/create-payment-link-api",
-).strip()
-NARDOPAY_WEBHOOK_SECRET = os.environ.get("NARDOPAY_WEBHOOK_SECRET", "").strip()
-NARDOPAY_WEBHOOK_URL = os.environ.get("NARDOPAY_WEBHOOK_URL", "").strip()
+# NOWPayments card rail. Non-custodial: the customer pays by card on the hosted
+# invoice and NOWPayments settles BTC straight to our own wallet.
+NOWPAYMENTS_API_KEY = os.environ.get("NOWPAYMENTS_API_KEY", "").strip()
+NOWPAYMENTS_API_URL = os.environ.get("NOWPAYMENTS_API_URL", "https://api.nowpayments.io/v1").strip().rstrip("/")
+NOWPAYMENTS_IPN_SECRET = os.environ.get("NOWPAYMENTS_IPN_SECRET", "").strip()
+# Card invoices are priced in USD; TZS is not on the card on-ramp's fiat list.
+NOWPAYMENTS_INVOICE_CURRENCY = os.environ.get("NOWPAYMENTS_INVOICE_CURRENCY", "USD").strip().upper()
 SMTP_USER = os.environ.get("OVARA_SMTP_USER", "").strip()
 SMTP_PASSWORD = os.environ.get("OVARA_SMTP_PASSWORD", "").strip()
 # Defaults point at the hosted support mailbox so no Google account is involved.
@@ -119,10 +119,10 @@ BTCPAY_WEBHOOK_SECRET = os.environ.get("OVARA_BTCPAY_WEBHOOK_SECRET", "").strip(
 # BTCPay settles in the store currency; orders are priced in TZS, so the
 # invoice is created in TZS and BTCPay quotes the BTC/XMR amount itself.
 BTCPAY_INVOICE_CURRENCY = os.environ.get("OVARA_BTCPAY_INVOICE_CURRENCY", "TZS").strip().upper()
-# Comma-separated rails offered at checkout. NardoPay is card, BTCPay is crypto.
+# Comma-separated rails offered at checkout. NOWPayments is card, BTCPay is crypto.
 PAYMENT_RAILS = [
     rail.strip().lower()
-    for rail in os.environ.get("OVARA_PAYMENT_RAILS", "btcpay,nardopay").split(",")
+    for rail in os.environ.get("OVARA_PAYMENT_RAILS", "btcpay,nowpayments").split(",")
     if rail.strip()
 ]
 PLANS = pricing.SUBSCRIPTION_PLANS
@@ -791,65 +791,77 @@ def add_months(value, months):
     return value.replace(year=year, month=month, day=day)
 
 
-def verify_nardopay_signature(raw_body, signature, secret):
-    if not secret or not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature, re.IGNORECASE):
+def verify_nowpayments_signature(raw_body, signature, secret):
+    """NOWPayments signs the IPN body with HMAC-SHA512 over sorted-key JSON."""
+    if not secret or not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{128}", signature, re.IGNORECASE):
         return False
-    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    try:
+        payload = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    expected = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha512).hexdigest()
     return hmac.compare_digest(expected, signature.lower())
 
 
-REFERRAL_BONUS_DAYS = {"weekly": 7, "monthly": 14, "semiannual": 21, "yearly": 30}
+NOWPAYMENTS_FAILED_STATUSES = {"failed", "expired", "refunded", "canceled", "cancelled"}
+NOWPAYMENTS_PAID_STATUSES = {"finished", "confirmed"}
 
 
-def apply_nardopay_event(event):
-    event_type = str(event.get("event") or "")
-    if event_type not in {"payment.completed", "subscription.renewed", "payment.failed"}:
-        return "ignored"
-    transaction_id = str(event.get("transaction_id") or "").strip()
-    metadata = event.get("metadata")
-    order_id = str(metadata.get("order_id") or "").strip() if isinstance(metadata, dict) else ""
-    if not transaction_id or not order_id:
-        raise ValueError("Webhook is missing its transaction or order reference.")
+def apply_nowpayments_event(event):
+    """Handle a NOWPayments IPN callback. Returns an outcome string."""
+    payment_id = str(event.get("payment_id") or "").strip()
+    order_id = str(event.get("order_id") or "").strip()
+    status = str(event.get("payment_status") or "").strip().lower()
+    if not payment_id or not order_id:
+        raise ValueError("Webhook is missing its payment or order reference.")
+    if not status:
+        raise ValueError("Webhook is missing a payment status.")
 
     with closing(connect_db()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute(
-            "SELECT 1 FROM nardopay_events WHERE transaction_id = ? AND event = ?",
-            (transaction_id, event_type),
+            "SELECT 1 FROM nowpayments_events WHERE payment_id = ? AND status = ?",
+            (payment_id, status),
         ).fetchone():
             return "duplicate"
-        order = db.execute("SELECT * FROM payment_orders WHERE id = ?", (order_id,)).fetchone()
+        order = db.execute(
+            "SELECT * FROM payment_orders WHERE id = ? AND provider = 'nowpayments'",
+            (order_id,),
+        ).fetchone()
         if not order:
             raise ValueError("Webhook references an unknown payment order.")
-        if event_type == "payment.failed":
-            db.execute(
-                "INSERT INTO nardopay_events (transaction_id, event, order_id, received_at) VALUES (?, ?, ?, ?)",
-                (transaction_id, event_type, order_id, now_iso()),
-            )
-            if order["status"] == "pending":
+        db.execute(
+            "INSERT INTO nowpayments_events (payment_id, status, order_id, received_at) VALUES (?, ?, ?, ?)",
+            (payment_id, status, order_id, now_iso()),
+        )
+        if status in NOWPAYMENTS_FAILED_STATUSES:
+            if order["status"] != "completed":
                 db.execute("UPDATE payment_orders SET status = 'failed' WHERE id = ?", (order_id,))
             return "recorded"
+        if status not in NOWPAYMENTS_PAID_STATUSES:
+            if order["status"] == "pending":
+                db.execute("UPDATE payment_orders SET status = 'processing' WHERE id = ?", (order_id,))
+            return "recorded"
+        if order["status"] == "completed":
+            return "duplicate"
 
-        if str(event.get("currency") or "").upper() != order["currency"]:
+        if str(event.get("price_currency") or "").upper() != order["currency"]:
             raise ValueError("Webhook currency does not match the payment order.")
         try:
-            received_amount = Decimal(str(event.get("amount")))
+            paid_amount = Decimal(str(event.get("price_amount")))
         except (InvalidOperation, TypeError, ValueError):
             raise ValueError("Webhook amount is invalid.") from None
-        if not received_amount.is_finite() or received_amount != Decimal(str(order["amount"])):
+        if not paid_amount.is_finite() or abs(paid_amount - Decimal(str(order["amount"]))) > Decimal("0.01"):
             raise ValueError("Webhook amount does not match the payment order.")
-        if str(event.get("status") or "").lower() != "completed":
-            raise ValueError("Payment completion event has not been confirmed as completed.")
 
-        db.execute(
-            "INSERT INTO nardopay_events (transaction_id, event, order_id, received_at) VALUES (?, ?, ?, ?)",
-            (transaction_id, event_type, order_id, now_iso()),
-        )
-        if order["status"] != "pending":
-            return "recorded"
-
-        _grant_subscription(db, order, order_id, transaction_id)
+        _grant_subscription(db, order, order_id, payment_id)
     return "processed"
+
+
+REFERRAL_BONUS_DAYS = {"weekly": 7, "monthly": 14, "semiannual": 21, "yearly": 30}
 
 
 def _grant_subscription(db, order, order_id, transaction_id):
@@ -943,18 +955,19 @@ def btcpay_configured():
     )
 
 
-def nardopay_configured():
+def nowpayments_configured():
     return bool(
-        NARDOPAY_API_KEY
-        and NARDOPAY_API_KEY != "YOUR_API_KEY_HERE"
-        and NARDOPAY_WEBHOOK_SECRET
-        and NARDOPAY_WEBHOOK_SECRET != "YOUR_WEBHOOK_SIGNING_SECRET_HERE"
+        NOWPAYMENTS_API_KEY
+        and NOWPAYMENTS_API_KEY != "YOUR_API_KEY_HERE"
+        and NOWPAYMENTS_IPN_SECRET
+        and NOWPAYMENTS_IPN_SECRET != "YOUR_IPN_SECRET_HERE"
+        and valid_public_url(NOWPAYMENTS_API_URL, allowed_schemes=("https",))
     )
 
 
 def enabled_payment_rails():
     """Rails that are both switched on and fully configured."""
-    available = {"btcpay": btcpay_configured(), "nardopay": nardopay_configured()}
+    available = {"btcpay": btcpay_configured(), "nowpayments": nowpayments_configured()}
     return [rail for rail in PAYMENT_RAILS if available.get(rail)]
 
 
@@ -1104,19 +1117,19 @@ def initialize_db():
                 amount INTEGER NOT NULL,
                 currency TEXT NOT NULL,
                 status TEXT NOT NULL,
-                provider TEXT NOT NULL DEFAULT 'nardopay',
+                provider TEXT NOT NULL DEFAULT 'nowpayments',
                 provider_link_id TEXT,
                 checkout_url TEXT,
                 provider_transaction_id TEXT,
                 created_at TEXT NOT NULL,
                 paid_at TEXT
             );
-            CREATE TABLE IF NOT EXISTS nardopay_events (
-                transaction_id TEXT NOT NULL,
-                event TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS nowpayments_events (
+                payment_id TEXT NOT NULL,
+                status TEXT NOT NULL,
                 order_id TEXT NOT NULL,
                 received_at TEXT NOT NULL,
-                PRIMARY KEY (transaction_id, event)
+                PRIMARY KEY (payment_id, status)
             );
             CREATE TABLE IF NOT EXISTS btcpay_events (
                 invoice_id TEXT NOT NULL,
@@ -1318,7 +1331,7 @@ def initialize_db():
         db.execute("UPDATE subscriptions SET seats = 4 WHERE seats != 4")
         order_columns = {row[1] for row in db.execute("PRAGMA table_info(payment_orders)")}
         if "provider" not in order_columns:
-            db.execute("ALTER TABLE payment_orders ADD COLUMN provider TEXT NOT NULL DEFAULT 'nardopay'")
+            db.execute("ALTER TABLE payment_orders ADD COLUMN provider TEXT NOT NULL DEFAULT 'nowpayments'")
         db.execute("CREATE INDEX IF NOT EXISTS payment_orders_provider ON payment_orders(provider)")
         db.execute("CREATE INDEX IF NOT EXISTS subscriptions_pairing_code ON subscriptions(pairing_code)")
         db.execute("CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id)")
@@ -5975,27 +5988,24 @@ class OvaraHandler(BaseHTTPRequestHandler):
         if not self.check_origin():
             return self.send_json(403, {"error": "Origin not allowed."})
         path, _catalog_query = self._api_path_and_query(self.path)
-        if path == "/api/webhooks/nardopay":
-            if not NARDOPAY_WEBHOOK_SECRET:
-                return self.send_json(503, {"error": "NardoPay webhook verification is not configured."})
+        if path == "/api/webhooks/nowpayments":
+            if not NOWPAYMENTS_IPN_SECRET:
+                return self.send_json(503, {"error": "NOWPayments webhook verification is not configured."})
             try:
                 raw_body = self.read_raw_body()
             except ValueError:
                 return self.send_json(413, {"error": "Webhook request is too large."})
-            signature = self.headers.get("X-NardoPay-Signature", "")
-            if not verify_nardopay_signature(raw_body, signature, NARDOPAY_WEBHOOK_SECRET):
-                return self.send_json(401, {"error": "Invalid NardoPay webhook signature."})
+            signature = self.headers.get("x-nowpayments-sig", "")
+            if not verify_nowpayments_signature(raw_body, signature, NOWPAYMENTS_IPN_SECRET):
+                return self.send_json(401, {"error": "Invalid NOWPayments webhook signature."})
             try:
                 event = json.loads(raw_body)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return self.send_json(400, {"error": "Invalid webhook JSON."})
             if not isinstance(event, dict):
                 return self.send_json(400, {"error": "Webhook body must be an object."})
-            header_event = self.headers.get("X-NardoPay-Event")
-            if header_event and header_event != event.get("event"):
-                return self.send_json(400, {"error": "Webhook event header does not match its body."})
             try:
-                outcome = apply_nardopay_event(event)
+                outcome = apply_nowpayments_event(event)
             except ValueError as error:
                 return self.send_json(400, {"error": str(error)})
             return self.send_json(200, {"ok": True, "outcome": outcome})
@@ -6129,56 +6139,44 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     (invoice_id, checkout_link, order_id),
                 )
             return self.send_json(200, {"ok": True, "order_id": order_id, "checkout_url": checkout_link})
-        if path == "/api/payments/nardopay/checkout":
+        if path == "/api/payments/nowpayments/checkout":
             user = self.require_user()
             if not user:
                 return
             plan_key = data.get("plan")
-            if not isinstance(plan_key, str):
-                return self.send_json(400, {"error": "Choose a valid subscription plan."})
-            plan = PLANS.get(plan_key)
+            plan = PLANS.get(plan_key) if isinstance(plan_key, str) else None
             if not plan:
                 return self.send_json(400, {"error": "Choose a valid subscription plan."})
-            endpoint = urlparse(NARDOPAY_CREATE_PAYMENT_LINK_URL)
-            webhook = valid_public_url(NARDOPAY_WEBHOOK_URL, allowed_schemes=("https",))
-            if (
-                not nardopay_configured()
-                or endpoint.scheme != "https"
-                or (endpoint.hostname or "").lower() != "mczqwqsvumfsneoknlep.supabase.co"
-                or endpoint.username
-                or endpoint.password
-                or endpoint.path != "/functions/v1/create-payment-link-api"
-                or not webhook
-                or urlparse(webhook).path.rstrip("/") != "/api/webhooks/nardopay"
-            ):
+            if not nowpayments_configured() or "nowpayments" not in PAYMENT_RAILS:
                 return self.send_json(503, {
-                    "error": "NardoPay is not configured. Set its API key, webhook signing secret, and public HTTPS webhook URL on the server."
+                    "error": "Card payments are not configured. Set the NOWPayments API key and IPN secret on the server."
                 })
-
             order_id = secrets.token_urlsafe(24)
-            created_at = now_iso()
+            amount = plan["usd_amount"]
             with closing(connect_db()) as db, db:
                 db.execute(
                     """INSERT INTO payment_orders
-                       (id, user_id, plan_key, amount, currency, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, 'creating', ?)""",
-                    (order_id, user["id"], plan_key, plan["checkout_amount"], plan["currency"], created_at),
+                       (id, user_id, plan_key, amount, currency, status, provider, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'creating', 'nowpayments', ?)""",
+                    (order_id, user["id"], plan_key, amount, NOWPAYMENTS_INVOICE_CURRENCY, now_iso()),
                 )
             payload = {
-                "link_type": "payment",
-                "product_name": f"Ovara+ {plan['label']} subscription",
-                "amount_mode": "fixed",
-                "amount": plan["checkout_amount"],
-                "currency": plan["currency"],
-                "description": f"{plan['label']} Ovara+ access for up to {plan['seats']} devices",
-                "metadata": {"order_id": order_id, "user_id": str(user["id"]), "plan_key": plan_key},
-                "webhook_url": webhook,
+                "price_amount": amount,
+                "price_currency": NOWPAYMENTS_INVOICE_CURRENCY.lower(),
+                "order_id": order_id,
+                "order_description": f"Ovara+ {plan['label']} subscription",
+                "ipn_callback_url": f"{PUBLIC_URL}/api/webhooks/nowpayments" if PUBLIC_URL else "",
+                "is_fixed_rate": True,
+                "is_fee_paid_by_user": True,
             }
+            if PUBLIC_URL:
+                payload["success_url"] = f"{PUBLIC_URL}/?paid=1"
+                payload["cancel_url"] = f"{PUBLIC_URL}/?cancelled=1"
             request = urllib.request.Request(
-                NARDOPAY_CREATE_PAYMENT_LINK_URL,
+                f"{NOWPAYMENTS_API_URL}/invoice",
                 data=json.dumps(payload).encode("utf-8"),
                 headers={
-                    "Authorization": f"Bearer {NARDOPAY_API_KEY}",
+                    "x-api-key": NOWPAYMENTS_API_KEY,
                     "Content-Type": "application/json",
                 },
                 method="POST",
@@ -6192,38 +6190,39 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     db.execute("UPDATE payment_orders SET status = ? WHERE id = ?", (status, order_id))
                 if status == "creation_unknown":
                     return self.send_json(502, {
-                        "error": "NardoPay did not confirm checkout creation. Check the NardoPay dashboard before retrying."
+                        "error": "NOWPayments did not confirm checkout creation. Check the NOWPayments dashboard before retrying."
                     })
-                return self.send_json(502, {"error": "NardoPay rejected checkout creation. Check the server configuration."})
+                return self.send_json(502, {"error": "NOWPayments rejected checkout creation. Check the server configuration."})
             except (urllib.error.URLError, TimeoutError, OSError):
                 with closing(connect_db()) as db, db:
                     db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
                 return self.send_json(502, {
-                    "error": "NardoPay did not confirm checkout creation. Check the NardoPay dashboard before retrying."
+                    "error": "NOWPayments did not confirm checkout creation. Check the NOWPayments dashboard before retrying."
                 })
             except (json.JSONDecodeError, UnicodeDecodeError):
                 with closing(connect_db()) as db, db:
                     db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
                 return self.send_json(502, {
-                    "error": "NardoPay returned an unreadable response. Check its dashboard before retrying."
+                    "error": "NOWPayments returned an unreadable response. Check its dashboard before retrying."
                 })
-            checkout_url = str(provider_response.get("url") or "").strip() if isinstance(provider_response, dict) else ""
-            link_id = str(provider_response.get("link_id") or "").strip() if isinstance(provider_response, dict) else ""
+            invoice_id = str(provider_response.get("id") or "").strip() if isinstance(provider_response, dict) else ""
+            checkout_url = str(provider_response.get("invoice_url") or "").strip() if isinstance(provider_response, dict) else ""
             checkout = valid_public_url(checkout_url, allowed_schemes=("https",))
-            if not isinstance(provider_response, dict) or provider_response.get("success") is not True or not checkout or not link_id:
+            if not invoice_id or not checkout:
                 with closing(connect_db()) as db, db:
                     db.execute("UPDATE payment_orders SET status = 'creation_unknown' WHERE id = ?", (order_id,))
                 return self.send_json(502, {
-                    "error": "NardoPay returned an invalid checkout response. Check its dashboard before retrying."
+                    "error": "NOWPayments returned an invalid checkout response. Check its dashboard before retrying."
                 })
             with closing(connect_db()) as db, db:
                 db.execute(
                     """UPDATE payment_orders
                        SET status = 'pending', provider_link_id = ?, checkout_url = ?
                        WHERE id = ?""",
-                    (link_id, checkout, order_id),
+                    (invoice_id, checkout, order_id),
                 )
             return self.send_json(200, {"ok": True, "order_id": order_id, "checkout_url": checkout})
+
         if path == "/api/admin/content":
             user = self.require_user("admin")
             if not user:
@@ -6458,7 +6457,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
         if path == "/api/device/pair":
             return self.send_json(410, {"error": "Device-code sign-in is not available yet. Use your email and password."})
         if path == "/api/demo/subscribe":
-            return self.send_json(410, {"error": "Demo subscriptions are disabled. Use NardoPay checkout."})
+            return self.send_json(410, {"error": "Demo subscriptions are disabled. Use card or Bitcoin checkout."})
         return self.send_json(404, {"error": "API route not found."})
 
     def do_PUT(self):

@@ -65,7 +65,7 @@ The app is published only on `127.0.0.1:8768`; the Moviebox helper APIs are reac
 3. Clone this repository on the VPS, create `.env` from `.env.example`, and set a unique `OVARA_ADMIN_PASSWORD` there. Keep `.env` private. Then run `docker compose up -d --build`.
 4. After the DNS records point to the VPS, install [`deploy/nginx/ovaraplus-acme.conf`](deploy/nginx/ovaraplus-acme.conf) as `/etc/nginx/sites-available/ovaraplus`, enable it with a symlink in `/etc/nginx/sites-enabled/`, and disable the default site. Create `/var/www/certbot`, run `nginx -t`, and reload Nginx. This temporary config serves ACME challenges only and does not expose the app over plain HTTP.
 5. Issue a certificate with `certbot certonly --webroot -w /var/www/certbot -d ovaraplus.com -d www.ovaraplus.com`. Install the final [`deploy/nginx/ovaraplus.conf`](deploy/nginx/ovaraplus.conf) at the same Nginx path, run `nginx -t`, and reload. Verify both HTTPS hostnames and `certbot renew --dry-run`.
-6. Only after HTTPS is verified, set `NARDOPAY_WEBHOOK_URL` in the private `.env` to `https://ovaraplus.com/api/webhooks/nardopay`, restart with `docker compose up -d`, and configure/test the signed NardoPay webhook. Never share API keys or webhook secrets in chat or commit them.
+6. Only after HTTPS is verified, set `NOWPAYMENTS_IPN_SECRET` in the private `.env` and register `https://ovaraplus.com/api/webhooks/nowpayments` as the IPN callback in the NOWPayments dashboard, restart with `docker compose up -d`, and test a signed callback. Never share API keys or webhook secrets in chat or commit them.
 
 On a new deployment, the admin account is initialized from `OVARA_ADMIN_PASSWORD`; changing that environment variable later does not change credentials already stored in the database. Back up the `ovara-data` volume and verify a restore before relying on it.
 
@@ -107,24 +107,24 @@ For a separate, resumable MovieBox source audit, run `python scripts/audit_movie
 
 For an optional local snapshot of verified tags, see [catalog-tags/README.md](catalog-tags/README.md). SQLite remains the source of truth; exports are neither automatic nor synchronized across machines.
 
-Subscription plans are configured for four devices each. Device accounts are created automatically; the account page exposes pairing, connected-device/IP details, expiry countdown and renewal messaging. Device fingerprints are hashed before storage. Estimated customer totals are weekly 3,000 TZS, monthly 10,000 TZS, six months 30,000 TZS, and yearly 50,000 TZS. Checkout base amounts assume a 17% fee observed on one payment; actual fees may vary, so customers must check the final amount on NardoPay. At 17% rounded to two decimals, the six-month total is 29,999.99 TZS. Since NardoPay charges in the merchant account's configured currency, the current checkout expects TZS; renewals are manual.
+Subscription plans are configured for four devices each. Device accounts are created automatically; the account page exposes pairing, connected-device/IP details, expiry countdown and renewal messaging. Device fingerprints are hashed before storage. Customer totals are weekly 3,000 TZS, monthly 10,000 TZS, six months 30,000 TZS, and yearly 60,000 TZS. Bitcoin checkout quotes the lower base amount and assumes a 17% fee observed on one payment; actual fees may vary, so customers must check the final amount on the invoice. At 17% rounded to two decimals, the six-month total is 29,999.99 TZS. Card checkout is priced in USD (2 / 4 / 12 / 24) because TZS is not on the card on-ramp's fiat list. Renewals are manual.
 
 Movies and series can be imported through Studio by choosing a local JSON file (up to 10 MB), entering a manifest URL, or pasting JSON. A manifest can contain both `movies` and `series` arrays; entries inherit their type from the array unless they specify `type`/`content_type`. Supported fields include `id`, `title`/`name`, `category`/`genre`, `country`/`region`, `poster_url`/`poster`/`thumbnail`, `description`, and `servers`/`links`/`streams`. It also accepts `stream_url`, `embed_url`, `source_url`, or `url`. Imports add or update up to 5,000 entries, and category filters appear for Movies and Series. Imported posters use the same cached artwork endpoint and thumbnail cards as live channels.
 
 Poster URLs are fetched and cached by the server with a seven-day browser cache. Browser cards use lazy loading and asynchronous decoding to reduce initial page load. Poster, manifest, and stream URLs must be public HTTP/HTTPS URLs without embedded credentials.
 
-The web prototype is **not ready for a public APK release**. NardoPay checkout and signed webhook handling are implemented but have not been tested with live credentials or deployed behind production HTTPS. The app still needs production authentication/deployment hardening, and catalog distribution rights must be verified. Treat any Android wrapper as an internal UI/device test only until licensed catalog access, security, payments, support, and Android TV/phone behavior are validated.
+The web prototype is **not ready for a public APK release**. Card and Bitcoin checkout with signed webhook handling are implemented but have not been tested with live credentials or deployed behind production HTTPS. The app still needs production authentication/deployment hardening, and catalog distribution rights must be verified. Treat any Android wrapper as an internal UI/device test only until licensed catalog access, security, payments, support, and Android TV/phone behavior are validated.
 
 ## BTCPay setup (Bitcoin rail)
 
-Crypto-only, no custodian, no KYC. The rail is inert until configured: with `OVARA_BTCPAY_URL` empty the Bitcoin button does not render and NardoPay is the only option.
+Crypto-only, no custodian, no KYC. The rail is inert until configured: with `OVARA_BTCPAY_URL` empty the Bitcoin button does not render and only the card rail is offered.
 
 1. Run BTCPay Server (self-hosted, or a hosted instance you control) and create a store. Set the store's default currency to TZS so invoices quote the same amount the app prices.
 2. Create an API key with invoice read/write for that store, and a webhook pointing at `https://ovaraplus.com/api/webhooks/btcpay` subscribed to `InvoiceSettled`, `InvoiceProcessing`, `InvoiceExpired`, and `InvoiceInvalid`. Copy the webhook secret.
 3. Set `OVARA_BTCPAY_URL`, `OVARA_BTCPAY_STORE_ID`, `OVARA_BTCPAY_API_KEY`, and `OVARA_BTCPAY_WEBHOOK_SECRET` in the ignored `.env`, then restart.
 4. Use a watch-only wallet: BTCPay holds the xpub, signing stays on your own device. Sweep to cold storage on a schedule; never leave a balance on the server.
 
-`OVARA_PAYMENT_RAILS` controls which buttons appear (`btcpay,nardopay` by default). Remove a rail to hide it without touching code. Access is granted only by a webhook whose `BTCPay-Sig` HMAC-SHA256 matches the raw body and whose invoice maps to a stored order; duplicates are idempotent and browser redirects never grant access.
+`OVARA_PAYMENT_RAILS` controls which buttons appear (`btcpay,nowpayments` by default). Remove a rail to hide it without touching code. Access is granted only by a webhook whose `BTCPay-Sig` HMAC-SHA256 matches the raw body and whose invoice maps to a stored order; duplicates are idempotent and browser redirects never grant access.
 
 ## Support address and mail
 
@@ -140,14 +140,31 @@ relay, which itself relays through Private Email, so also no Google), and `gmail
 (direct, fallback). See `docs/DNS-RECORDS.md` for the published DMARC record and
 the relay DKIM key.
 
-## NardoPay setup
+## NOWPayments setup (card rail)
 
-1. In [NardoPay API Keys](https://nardopay.com/docs/authentication), create an API key under **Dashboard → Developer Tools → API Keys**.
-2. Create or view the webhook signing secret under [Webhooks & verification](https://nardopay.com/docs/webhooks) → **Dashboard → Developer Tools → Webhooks**. This is separate from the API key.
-3. Set the NardoPay entries in the ignored `.env` file. Set `NARDOPAY_WEBHOOK_URL` to the public HTTPS address ending in `/api/webhooks/nardopay`; never paste either secret into the browser or chat.
-4. Confirm the NardoPay account profile currency is TZS: the checkout request sends TZS as a fallback, but the account profile currency takes precedence. Restart the app, then test checkout and signed webhook delivery before enabling real payments. NardoPay test checkouts do not send webhooks, so use a separate signed test event and verify it against a known pending order.
+Cards, Apple Pay and Google Pay, settled as BTC to our own wallet. NOWPayments is
+non-custodial: it never holds a balance for us, it forwards the coins. The rail is
+inert until configured, and the Card button hides itself when it is not.
 
-Checkout requests create fixed-price payment links using the lower base amount and attach a random server-generated `metadata.order_id`. The stored expected amount is that base amount; confirm with NardoPay that webhooks report it rather than the fee-inclusive total before accepting live payments. Subscription access is granted only for a valid HMAC-SHA256 webhook whose order reference, completed status, amount, and currency all match the stored order. Duplicate events are idempotent. Browser redirects do not grant access. The create-link endpoint does not document an idempotency key, so if a request times out, check the NardoPay dashboard before trying again.
+1. Create a NOWPayments account and complete KYB. The card on-ramp (Banxa) requires
+   it before live card payments; crypto-only invoices work without it.
+2. In **Account → Payments**, set the payout wallet to our own BTC address. This is
+   the whole point of the rail — if it is left on the default, funds sit with them.
+3. In **Account → API keys**, create an API key. In **Account → Payments → IPN**,
+   set the callback URL to `https://ovaraplus.com/api/webhooks/nowpayments` and copy
+   the IPN secret.
+4. Set `NOWPAYMENTS_API_KEY` and `NOWPAYMENTS_IPN_SECRET` in the ignored `.env` (or
+   `NP.env`, which loads first), then restart. Never paste either secret into the
+   browser or chat.
+5. Run one real low-value card payment before enabling the rail publicly.
+
+Checkout creates a hosted invoice priced in USD with a random server-generated
+`order_id`, and stores that order as `pending`. Access is granted only by an IPN
+callback whose `x-nowpayments-sig` HMAC-SHA512 matches the sorted-key JSON body and
+whose order reference, paid status, amount and currency all match the stored order.
+Duplicate callbacks are idempotent. Browser redirects never grant access. The
+invoice endpoint has no idempotency key, so if a request times out the order is
+marked `creation_unknown` — check the NOWPayments dashboard before retrying.
 
 ## Legacy FGCODE setup
 
@@ -187,7 +204,7 @@ Channel playback for those existing entries resolves `/glasbi` and, when needed,
 
 - Only publish catalog entries and links you are authorized to distribute. Verify rights with the provider before exposing this app to anyone else.
 - A public playlist, a large raw entry count, or a working URL does not establish licensing, uniqueness, or uptime. The AIS7 URL previously tested is a single stream page, not a catalog fallback for unrelated channels.
-- The legacy `/api/demo/subscribe` route is disabled. Plan purchases use NardoPay checkout; access is not activated until a verified webhook arrives. Plans allow up to four paired devices.
+- The legacy `/api/demo/subscribe` route is disabled. Plan purchases use card or Bitcoin checkout; access is not activated until a verified webhook arrives. Plans allow up to four paired devices.
 - Google and Apple sign-in are placeholders pending OAuth app credentials.
 - Sign-in offers a checked-by-default “Remember me” option for 30 days. It stores only a hash of the random session token in SQLite, never the password; signing out revokes the remembered session. Sessions without “Remember me” remain in-memory and expire after eight hours.
 - The server listens on all interfaces by default for LAN access. This prototype still needs production TLS, a durable session store, email service, and deployment hardening; do not expose it to the internet. Set `OVARA_HOST=127.0.0.1` to restrict access to the host machine.

@@ -42,11 +42,11 @@ class EntryAuthTests(unittest.TestCase):
                 );
                 CREATE TABLE payment_orders (
                     id TEXT PRIMARY KEY, user_id INTEGER, plan_key TEXT, amount REAL, currency TEXT, status TEXT,
-                    provider_transaction_id TEXT, paid_at TEXT
+                    provider TEXT NOT NULL DEFAULT 'nowpayments', provider_transaction_id TEXT, paid_at TEXT
                 );
-                CREATE TABLE nardopay_events (
-                    transaction_id TEXT, event TEXT, order_id TEXT, received_at TEXT,
-                    PRIMARY KEY (transaction_id, event)
+                CREATE TABLE nowpayments_events (
+                    payment_id TEXT, status TEXT, order_id TEXT, received_at TEXT,
+                    PRIMARY KEY (payment_id, status)
                 );
             """)
         self.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.OvaraHandler)
@@ -157,19 +157,20 @@ class EntryAuthTests(unittest.TestCase):
         user = app.finish_registration("paid@example.test", send.call_args.args[1])
         with closing(app.connect_db()) as db, db:
             db.execute("INSERT INTO payment_orders (id,user_id,plan_key,amount,currency,status) "
-                       "VALUES ('order-ref',?,'weekly',2564.10,'TZS','pending')", (user["id"],))
-        event = {"event": "payment.completed", "transaction_id": "txn-ref", "amount": 2564.10,
-                 "currency": "TZS", "status": "completed", "metadata": {"order_id": "order-ref"}}
+                       "VALUES ('order-ref',?,'weekly',2.0,'USD','pending')", (user["id"],))
+        event = {"payment_id": 77, "payment_status": "finished", "price_amount": 2.0,
+                 "price_currency": "usd", "order_id": "order-ref"}
         body = json.dumps(event)
         secret = "local-webhook-test"
-        signature = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
-        with mock.patch.object(app, "NARDOPAY_WEBHOOK_SECRET", secret):
-            status, _, _ = self.request("POST", "/api/webhooks/nardopay", event,
-                                        {"X-NardoPay-Signature": "invalid"})
+        canonical = json.dumps(event, sort_keys=True, separators=(",", ":"))
+        signature = hmac.new(secret.encode(), canonical.encode(), hashlib.sha512).hexdigest()
+        with mock.patch.object(app, "NOWPAYMENTS_IPN_SECRET", secret):
+            status, _, _ = self.request("POST", "/api/webhooks/nowpayments", event,
+                                        {"x-nowpayments-sig": "invalid"})
             self.assertEqual(status, 401)
             for expected in ("processed", "duplicate"):
-                status, _, payload = self.request("POST", "/api/webhooks/nardopay", event,
-                                                  {"X-NardoPay-Signature": signature})
+                status, _, payload = self.request("POST", "/api/webhooks/nowpayments", event,
+                                                  {"x-nowpayments-sig": signature})
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(payload)["outcome"], expected)
         with closing(app.connect_db()) as db:
