@@ -98,7 +98,9 @@ chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloa
 
 ### 7a. Avoid a second passphrase prompt at boot
 Without this, GRUB asks for the passphrase and then initramfs asks again.
+The keyfile must be ENROLLED as a keyslot first, or crypttab cannot use it:
 ```
+cryptsetup luksAddKey /dev/<ROOTPART> /mnt/backup/runbook/backup.key
 mkdir -p /mnt/etc/luks-keys
 cp /mnt/backup/runbook/backup.key /mnt/etc/luks-keys/cryptroot.key
 chmod 400 /mnt/etc/luks-keys/cryptroot.key
@@ -116,6 +118,24 @@ The 4 GB /swapfile now sits on encrypted root, so it is covered. Nothing to do.
 umount -R /mnt; cryptsetup close cryptroot; reboot
 ```
 GRUB will ask for the passphrase. If it does not, boot the USB again and redo step 7.
+
+### 9a. If GRUB cannot unlock
+GRUB tries keyslots in priority order and skips ones it cannot parse, but if it
+picks the argon2id slot first it will fail. Boot the USB, open the volume, and
+drop the argon2id slot so only pbkdf2 remains:
+```
+cryptsetup luksDump /dev/<ROOTPART>          # note which slot is argon2id
+cryptsetup luksKillSlot /dev/<ROOTPART> <N>  # N = the argon2id slot
+```
+Then redo step 7. Do NOT kill slot 0 — that is the pbkdf2 one GRUB needs.
+
+### 9b. If it drops to an initramfs prompt
+The crypttab entry is wrong. At the prompt:
+```
+cryptsetup open /dev/<ROOTPART> cryptroot    # passphrase
+exit
+```
+Then boot the USB and redo 7a, checking that `luksDump` shows the keyfile slot.
 
 ## 10. After boot — restore the key stick
 The stick currently holds the ISO. Rewrite it as the key holder:
