@@ -332,6 +332,7 @@ class BTCPayTests(unittest.TestCase):
             BTCPAY_URL="",
             NOWPAYMENTS_API_KEY="key",
             NOWPAYMENTS_IPN_SECRET="secret",
+            NOWPAYMENTS_PAYOUT_ADDRESS="bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22",
             PAYMENT_RAILS=["btcpay", "nowpayments"],
         ):
             self.assertEqual(app.enabled_payment_rails(), ["nowpayments"])

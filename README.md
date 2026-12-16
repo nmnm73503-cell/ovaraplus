@@ -148,15 +148,19 @@ inert until configured, and the Card button hides itself when it is not.
 
 1. Create a NOWPayments account and complete KYB. The card on-ramp (Banxa) requires
    it before live card payments; crypto-only invoices work without it.
-2. In **Account → Payments**, set the payout wallet to our own BTC address. This is
-   the whole point of the rail — if it is left on the default, funds sit with them.
-3. In **Account → API keys**, create an API key. In **Account → Payments → IPN**,
+2. In **Account → API keys**, create an API key. In **Account → Payments → IPN**,
    set the callback URL to `https://ovaraplus.com/api/webhooks/nowpayments` and copy
    the IPN secret.
-4. Set `NOWPAYMENTS_API_KEY` and `NOWPAYMENTS_IPN_SECRET` in the ignored `.env` (or
-   `NP.env`, which loads first), then restart. Never paste either secret into the
-   browser or chat.
-5. Run one real low-value card payment before enabling the rail publicly.
+3. Set `NOWPAYMENTS_API_KEY`, `NOWPAYMENTS_IPN_SECRET` and `NOWPAYMENTS_PAYOUT_ADDRESS`
+   in the ignored `.env` (or `NP.env`, which loads first), then restart. Never paste a
+   secret into the browser or chat.
+4. Run one real low-value card payment before enabling the rail publicly.
+
+`NOWPAYMENTS_PAYOUT_ADDRESS` is our own BTC address and is sent on every invoice as
+`payout_address`/`payout_currency`, so each payment settles straight to our wallet
+instead of a NOWPayments balance. The Card button stays hidden until it is a valid
+address — that is deliberate, because a rail that pays into their balance is not the
+rail we want.
 
 Checkout creates a hosted invoice priced in USD with a random server-generated
 `order_id`, and stores that order as `pending`. Access is granted only by an IPN

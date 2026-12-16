@@ -154,7 +154,7 @@ Regardless of choice:
 
 ## 7. Layer 6 — Payments
 
-NardoPay is gone. The card front is now **NOWPayments**: non-custodial, card + Apple Pay + Google Pay, auto-converted and settled as BTC to our own wallet. It is still a third party in the path, so treat it as a convenience rail, not the core — but it no longer holds a balance for us, which removes the freeze risk that mattered.
+NardoPay is gone. The card front is now **NOWPayments**: non-custodial, card + Apple Pay + Google Pay, auto-converted and settled as BTC to our own wallet. Every invoice carries our own `payout_address`, so the coins never rest in a NOWPayments balance. It is still a third party in the path, so treat it as a convenience rail, not the core — but it no longer holds funds for us, which removes the freeze risk that mattered.
 
 Add, in this order:
 

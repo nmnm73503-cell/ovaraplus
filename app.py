@@ -98,6 +98,10 @@ NOWPAYMENTS_API_URL = os.environ.get("NOWPAYMENTS_API_URL", "https://api.nowpaym
 NOWPAYMENTS_IPN_SECRET = os.environ.get("NOWPAYMENTS_IPN_SECRET", "").strip()
 # Card invoices are priced in USD; TZS is not on the card on-ramp's fiat list.
 NOWPAYMENTS_INVOICE_CURRENCY = os.environ.get("NOWPAYMENTS_INVOICE_CURRENCY", "USD").strip().upper()
+# Payout target. With these set the invoice settles straight to our own wallet
+# instead of sitting in a NOWPayments balance, so there is nothing to withdraw.
+NOWPAYMENTS_PAYOUT_ADDRESS = os.environ.get("NOWPAYMENTS_PAYOUT_ADDRESS", "").strip()
+NOWPAYMENTS_PAYOUT_CURRENCY = os.environ.get("NOWPAYMENTS_PAYOUT_CURRENCY", "btc").strip().lower()
 SMTP_USER = os.environ.get("OVARA_SMTP_USER", "").strip()
 SMTP_PASSWORD = os.environ.get("OVARA_SMTP_PASSWORD", "").strip()
 # Defaults point at the hosted support mailbox so no Google account is involved.
@@ -747,6 +751,21 @@ def valid_public_url(value, allowed_schemes=("http", "https")):
     return url
 
 
+def valid_btc_address(value):
+    """Accept a mainnet bech32 or base58 Bitcoin address, nothing else."""
+    address = str(value or "").strip()
+    if not 14 <= len(address) <= 90:
+        return ""
+    lowered = address.lower()
+    if lowered.startswith("bc1"):
+        if not re.fullmatch(r"bc1[02-9ac-hj-np-z]{11,87}", lowered):
+            return ""
+        return lowered
+    if address[0] in "13" and re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{25,34}", address):
+        return address
+    return ""
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -962,6 +981,7 @@ def nowpayments_configured():
         and NOWPAYMENTS_IPN_SECRET
         and NOWPAYMENTS_IPN_SECRET != "YOUR_IPN_SECRET_HERE"
         and valid_public_url(NOWPAYMENTS_API_URL, allowed_schemes=("https",))
+        and valid_btc_address(NOWPAYMENTS_PAYOUT_ADDRESS)
     )
 
 
@@ -6149,7 +6169,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "Choose a valid subscription plan."})
             if not nowpayments_configured() or "nowpayments" not in PAYMENT_RAILS:
                 return self.send_json(503, {
-                    "error": "Card payments are not configured. Set the NOWPayments API key and IPN secret on the server."
+                    "error": "Card payments are not configured. Set the NOWPayments API key, IPN secret and payout address on the server."
                 })
             order_id = secrets.token_urlsafe(24)
             amount = plan["usd_amount"]
@@ -6168,6 +6188,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "ipn_callback_url": f"{PUBLIC_URL}/api/webhooks/nowpayments" if PUBLIC_URL else "",
                 "is_fixed_rate": True,
                 "is_fee_paid_by_user": True,
+                "payout_address": NOWPAYMENTS_PAYOUT_ADDRESS,
+                "payout_currency": NOWPAYMENTS_PAYOUT_CURRENCY,
             }
             if PUBLIC_URL:
                 payload["success_url"] = f"{PUBLIC_URL}/?paid=1"

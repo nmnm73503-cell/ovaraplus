@@ -364,6 +364,8 @@ class NowPaymentsTests(unittest.TestCase):
             "NOWPAYMENTS_IPN_SECRET": "test-ipn-secret",
             "NOWPAYMENTS_API_URL": "https://api.nowpayments.io/v1",
             "NOWPAYMENTS_INVOICE_CURRENCY": "USD",
+            "NOWPAYMENTS_PAYOUT_ADDRESS": "bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22",
+            "NOWPAYMENTS_PAYOUT_CURRENCY": "btc",
             "PAYMENT_RAILS": ["btcpay", "nowpayments"],
             "PUBLIC_URL": "https://billing.example.test",
         }
@@ -392,6 +394,9 @@ class NowPaymentsTests(unittest.TestCase):
             self.assertEqual(provider_payload["price_amount"], app.PLANS["weekly"]["usd_amount"])
             self.assertEqual(provider_payload["price_currency"], "usd")
             self.assertEqual(provider_payload["order_id"], body["order_id"])
+            # The invoice must settle to our own wallet, not a NOWPayments balance.
+            self.assertEqual(provider_payload["payout_address"], "bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22")
+            self.assertEqual(provider_payload["payout_currency"], "btc")
             self.assertEqual(
                 provider_payload["ipn_callback_url"],
                 "https://billing.example.test/api/webhooks/nowpayments",
@@ -407,6 +412,38 @@ class NowPaymentsTests(unittest.TestCase):
             )
         finally:
             server.server_close()
+
+    def test_payout_address_validation(self):
+        self.assertEqual(
+            app.valid_btc_address("bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22"),
+            "bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22",
+        )
+        # bech32 is case-insensitive; normalise to lower case.
+        self.assertEqual(
+            app.valid_btc_address("BC1QLX8KVRA7YNH9ZF98XE8LVZP930LZGLSMVHRK22"),
+            "bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22",
+        )
+        self.assertEqual(
+            app.valid_btc_address("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"),
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",
+        )
+        for bad in ("", "   ", "not-an-address", "bc1", "0BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"):
+            self.assertEqual(app.valid_btc_address(bad), "", bad)
+
+    def test_rail_is_hidden_without_a_payout_address(self):
+        settings = {
+            "NOWPAYMENTS_API_KEY": "test-api-key",
+            "NOWPAYMENTS_IPN_SECRET": "test-ipn-secret",
+            "NOWPAYMENTS_API_URL": "https://api.nowpayments.io/v1",
+            "NOWPAYMENTS_PAYOUT_ADDRESS": "",
+            "PAYMENT_RAILS": ["nowpayments"],
+        }
+        with mock.patch.multiple(app, **settings):
+            self.assertFalse(app.nowpayments_configured())
+            self.assertEqual(app.enabled_payment_rails(), [])
+        with mock.patch.multiple(app, **{**settings, "NOWPAYMENTS_PAYOUT_ADDRESS": "bc1qlx8kvra7ynh9zf98xe8lvzp930lzglsmvhrk22"}):
+            self.assertTrue(app.nowpayments_configured())
+            self.assertEqual(app.enabled_payment_rails(), ["nowpayments"])
 
 
 if __name__ == "__main__":
