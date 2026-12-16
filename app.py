@@ -67,6 +67,7 @@ SESSIONS = {}
 VOD_METADATA_SYNC_LOCK = threading.Lock()
 VOD_CATALOG_SYNC_LOCK = threading.Lock()
 LIVE_SYNC_LOCK = threading.Lock()
+LIVE_PROBE_LOCK = threading.Lock()
 MEDIA_SOURCES = {}
 ARTWORK_CACHE = DATA_DIR / ".cache" / "artwork"
 ARTWORK_CACHE.mkdir(parents=True, exist_ok=True)
@@ -185,6 +186,19 @@ TRANSCODE_QUALITY_HEIGHTS = (1080, 720, 480, 360)
 AUTO_SYNC_ON_DEPLOY = os.environ.get("OVARA_AUTO_SYNC_ON_DEPLOY", "1").strip() != "0"
 LIVE_SYNC_ON_START = os.environ.get("OVARA_LIVE_SYNC_ON_START", "1").strip() != "0"
 LIVE_SYNC_REFRESH_MINUTES = int(os.environ.get("OVARA_LIVE_SYNC_REFRESH_MINUTES", "360"))
+LIVE_PROBE_ON_START = os.environ.get("OVARA_LIVE_PROBE_ON_START", "1").strip() != "0"
+LIVE_PROBE_INTERVAL_MINUTES = int(os.environ.get("OVARA_LIVE_PROBE_INTERVAL_MINUTES", "180"))
+LIVE_PROBE_BATCH = int(os.environ.get("OVARA_LIVE_PROBE_BATCH", "400"))
+LIVE_PROBE_WORKERS = int(os.environ.get("OVARA_LIVE_PROBE_WORKERS", "24"))
+LIVE_PROBE_TIMEOUT = int(os.environ.get("OVARA_LIVE_PROBE_TIMEOUT", "12"))
+LIVE_PROBE_STALE_SECONDS = int(os.environ.get("OVARA_LIVE_PROBE_STALE_SECONDS", "86400"))
+LIVE_PROBE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+LIVE_PROBE_SSL = ssl.create_default_context()
+LIVE_PROBE_SSL.check_hostname = False
+LIVE_PROBE_SSL.verify_mode = ssl.CERT_NONE
 DEMO_MODE = os.environ.get("OVARA_DEMO_MODE", "1").strip() != "0"
 DEPLOY_MANIFEST_PATH = os.environ.get("OVARA_DEPLOY_MANIFEST_PATH", "catalog/deploy-manifest.json").strip()
 DEPLOY_SYNC_SECRET = os.environ.get("OVARA_DEPLOY_SYNC_SECRET", "").strip()
@@ -2647,6 +2661,145 @@ def repair_radio_live_separation(db):
         )
         fixed += 1
     return fixed
+
+
+def _live_server_url(servers_json):
+    try:
+        servers = json.loads(servers_json or "[]")
+    except (ValueError, TypeError):
+        return ""
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        url = str(server.get("source_url") or server.get("url") or "").strip()
+        if url:
+            return url
+    return ""
+
+
+def _probe_live_url(url):
+    """Return (status, code) for one stream URL. `ok` means bytes arrived."""
+    if not url:
+        return "bad", "nourl"
+    last = ""
+    for _ in range(2):
+        try:
+            request = urllib.request.Request(
+                url, headers={"User-Agent": LIVE_PROBE_UA, "Accept": "*/*"}
+            )
+            with urllib.request.urlopen(request, timeout=LIVE_PROBE_TIMEOUT, context=LIVE_PROBE_SSL) as response:
+                response.read(2048)
+                return "ok", str(getattr(response, "status", 200))
+        except urllib.error.HTTPError as error:
+            last = str(error.code)
+            if error.code and error.code < 500:
+                return "bad", last
+        except Exception as error:  # noqa: BLE001 - any transport failure is a dead stream
+            last = type(error).__name__
+        time.sleep(0.4)
+    return "bad", last
+
+
+def probe_live_channels(db, limit=None, only_unprobed=False):
+    """Probe live rows with no verdict yet (or a stale one), then prune failures.
+
+    The pruner can only act on rows that carry a `live_probe` entry, so newly
+    imported channels stayed invisible to it. This sweep closes that gap: it
+    probes the backlog in bounded batches and records the verdict. Rows that
+    were never probed come first, then the oldest verdicts, so a channel that
+    died since its last check is caught on the next pass.
+    """
+    limit = LIVE_PROBE_BATCH if limit is None else limit
+    stale_before = int(time.time()) - max(60, LIVE_PROBE_STALE_SECONDS)
+    condition = "p.id IS NULL" if only_unprobed else "(p.id IS NULL OR p.ts < ?)"
+    params = (limit,) if only_unprobed else (stale_before, limit)
+    rows = db.execute(
+        f"""SELECT c.id, c.servers_json FROM content c
+            LEFT JOIN live_probe p ON p.id = c.id
+            WHERE c.content_type = 'live' AND {condition}
+            ORDER BY c.enabled DESC, COALESCE(p.ts, 0) ASC
+            LIMIT ?""",
+        params,
+    ).fetchall()
+    if not rows:
+        return {"probed": 0, "ok": 0, "bad": 0, "pruned": 0, "restored": 0}
+
+    def work(row):
+        url = _live_server_url(row["servers_json"])
+        if not url:
+            return row["id"], "bad", "nourl"
+        return row["id"], *_probe_live_url(url)
+
+    results = []
+    with ThreadPoolExecutor(max_workers=max(1, LIVE_PROBE_WORKERS)) as pool:
+        for content_id, status, code in pool.map(work, rows):
+            results.append((content_id, status, code))
+
+    stamp = int(time.time())
+    db.executemany(
+        "INSERT INTO live_probe (id, status, code, ts) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET status = excluded.status, code = excluded.code, ts = excluded.ts",
+        [(content_id, status, code, stamp) for content_id, status, code in results],
+    )
+    db.commit()
+    pruned, restored = prune_dead_live_channels(db)
+    db.commit()
+    ok = sum(1 for _, status, _ in results if status == "ok")
+    return {
+        "probed": len(results),
+        "ok": ok,
+        "bad": len(results) - ok,
+        "pruned": pruned,
+        "restored": restored,
+    }
+
+
+def run_live_probe_sweep():
+    """Drain the unprobed backlog, then keep sweeping on a slow cadence."""
+    if not LIVE_PROBE_LOCK.acquire(blocking=False):
+        return {"skipped": True}
+    try:
+        totals = {"probed": 0, "ok": 0, "bad": 0, "pruned": 0, "restored": 0}
+        # Phase 1: everything that has never been checked.
+        while True:
+            with connect_db() as db:
+                result = probe_live_channels(db, only_unprobed=True)
+            for key in totals:
+                totals[key] += result[key]
+            print("[live-probe]", json.dumps(result), flush=True)
+            if result["probed"] < LIVE_PROBE_BATCH:
+                break
+        # Phase 2: the oldest verdicts, so channels that died since are caught.
+        with connect_db() as db:
+            result = probe_live_channels(db)
+        for key in totals:
+            totals[key] += result[key]
+        with connect_db() as db:
+            sync_state_set(db, "live_probe_last_at", now_iso())
+            sync_state_set(db, "live_probe_last_summary", json.dumps(totals))
+            db.commit()
+        print("[live-probe] sweep done:", json.dumps(totals), flush=True)
+        return totals
+    except Exception as error:  # noqa: BLE001 - a failed sweep must not kill the loop
+        print("[live-probe] failed:", error, flush=True)
+        return {"error": str(error)}
+    finally:
+        LIVE_PROBE_LOCK.release()
+
+
+def live_probe_forever():
+    run_live_probe_sweep()
+    interval = max(15, LIVE_PROBE_INTERVAL_MINUTES) * 60
+    while True:
+        time.sleep(interval)
+        run_live_probe_sweep()
+
+
+def start_live_probe_background():
+    if not LIVE_PROBE_ON_START:
+        return
+    threading.Thread(target=live_probe_forever, name="live-probe", daemon=True).start()
+    print("[live-probe] sweep scheduled.", flush=True)
 
 
 def prune_dead_live_channels(db):
@@ -5694,18 +5847,32 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 live_total = db.execute(
                     "SELECT COUNT(*) FROM content WHERE content_type = 'live' AND enabled = 1"
                 ).fetchone()[0]
+                unprobed = db.execute(
+                    """SELECT COUNT(*) FROM content c
+                       WHERE c.content_type = 'live' AND c.enabled = 1
+                         AND NOT EXISTS (SELECT 1 FROM live_probe p WHERE p.id = c.id)"""
+                ).fetchone()[0]
                 return self.send_json(200, {
                     "probed": probed,
                     "ok": counts.get("ok", 0),
                     "bad": counts.get("bad", 0),
                     "nourl": counts.get("nourl", 0),
                     "live_enabled": live_total,
+                    "unprobed": unprobed,
+                    "last_sweep_at": sync_state_get(db, "live_probe_last_at", ""),
+                    "last_sweep": sync_state_get(db, "live_probe_last_summary", ""),
                     "alive_ratio": round(counts.get("ok", 0) / probed, 4) if probed else None,
                 })
         if path == "/api/admin/catalog/live-prune":
             return self.send_json(405, {
                 "error": "Use POST to disable dead live channels.",
                 "post": "/api/admin/catalog/live-prune",
+                "status": "/api/admin/catalog/live-health",
+            })
+        if path == "/api/admin/catalog/live-probe":
+            return self.send_json(405, {
+                "error": "Use POST to probe unprobed live channels.",
+                "post": "/api/admin/catalog/live-probe",
                 "status": "/api/admin/catalog/live-health",
             })
         if path == "/api/admin/catalog/vod-bulk-status":
@@ -6215,6 +6382,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 )
                 db.commit()
             return self.send_json(200, {"ok": True, "pruned": pruned, "restored": restored})
+        if path == "/api/admin/catalog/live-probe":
+            user = self.require_user("admin")
+            if not user:
+                return
+            if LIVE_PROBE_LOCK.locked():
+                return self.send_json(409, {"error": "A live probe sweep is already running."})
+            threading.Thread(target=run_live_probe_sweep, name="live-probe-admin", daemon=True).start()
+            return self.send_json(202, {"ok": True, "status": "started"})
         if path == "/api/admin/catalog/vod-bulk-sync":
             user = self.require_user("admin")
             if not user:
@@ -6674,6 +6849,7 @@ if __name__ == "__main__":
         ).start()
     start_deploy_catalog_sync_background()
     start_live_catalog_sync_background()
+    start_live_probe_background()
     start_moviebox_sync_background()
     start_radio_browser_sync_background()
     start_vod_bulk_sync_background()
