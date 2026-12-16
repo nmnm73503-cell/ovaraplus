@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Switch the app's outbound mail between direct Gmail and the local Postfix
-# relay. The local relay keeps From: no-reply@ovaraplus.com, so the Gmail
-# address stops leaking. It only works once DKIM is published in DNS.
+# Switch the app's outbound mail between the hosted support mailbox, the local
+# Postfix relay, and direct Gmail. Only the Gmail mode leaks a Google address in
+# the From header, so it is the fallback rather than the default.
 #
-#   scripts/switch-mail-relay.sh local        # via Postfix (hides Gmail)
-#   scripts/switch-mail-relay.sh gmail        # direct Gmail (always works)
-#   scripts/switch-mail-relay.sh privateemail # via the support mailbox
+#   scripts/switch-mail-relay.sh privateemail [password]  # from support@ (preferred)
+#   scripts/switch-mail-relay.sh local                    # via Postfix, no Google
+#   scripts/switch-mail-relay.sh gmail                    # direct Gmail (fallback)
 #   scripts/switch-mail-relay.sh status
 set -euo pipefail
 
@@ -63,14 +63,21 @@ case "${1:-status}" in
         } >> "$ENV_FILE"
         restart_app
         echo "mail now goes direct to Gmail (From is rewritten to the Gmail address)"
+        echo "fallback only - SPF needs include:_spf.google.com for this to align"
         ;;
     privateemail)
         # Sends straight from the hosted mailbox. Needs the mailbox password in
         # OVARA_SUPPORT_PASSWORD; the address itself is OVARA_SUPPORT_EMAIL.
         support_addr="$(grep -E '^OVARA_SUPPORT_EMAIL=' "$ENV_FILE" | cut -d= -f2- || true)"
-        support_pass="$(grep -E '^OVARA_SUPPORT_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || true)"
+        support_pass="${2:-}"
+        if [[ -n "$support_pass" ]]; then
+            sed -i -E '/^OVARA_SUPPORT_PASSWORD=/d' "$ENV_FILE"
+            printf 'OVARA_SUPPORT_PASSWORD=%s\n' "$support_pass" >> "$ENV_FILE"
+        else
+            support_pass="$(grep -E '^OVARA_SUPPORT_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || true)"
+        fi
         [[ -n "$support_addr" ]] || die "set OVARA_SUPPORT_EMAIL in $ENV_FILE first"
-        [[ -n "$support_pass" ]] || die "set OVARA_SUPPORT_PASSWORD in $ENV_FILE first"
+        [[ -n "$support_pass" ]] || die "pass the mailbox password as the 2nd argument"
         strip_smtp
         {
             echo "OVARA_SMTP_HOST=mail.privateemail.com"
@@ -81,12 +88,12 @@ case "${1:-status}" in
             echo "OVARA_SMTP_FROM=$support_addr"
         } >> "$ENV_FILE"
         restart_app
-        echo "mail now sends from $support_addr via Private Email"
+        echo "mail now sends from $support_addr via Private Email (no Google)"
         ;;
     status)
         grep -E '^OVARA_SMTP_' "$ENV_FILE" | sed -E 's/^(OVARA_SMTP_PASSWORD=).*/\1***/' || echo "no SMTP keys set"
         ;;
     *)
-        die "usage: $0 {local|gmail|privateemail|status}"
+        die "usage: $0 {privateemail [password]|local|gmail|status}"
         ;;
 esac

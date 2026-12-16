@@ -77,7 +77,7 @@ class PasswordResetTests(unittest.TestCase):
 
     def test_smtp_uses_tls_and_link_without_logging_token(self):
         with mock.patch.multiple(app, SMTP_USER="sender@example.test", SMTP_PASSWORD="test-only",
-                                 PUBLIC_URL="https://example.test"), \
+                                 PUBLIC_URL="https://example.test", SMTP_SECURITY="starttls"), \
                 mock.patch("app.smtplib.SMTP") as smtp:
             app.send_password_reset("user@example.test", "abc")
             connection = smtp.return_value.__enter__.return_value
@@ -86,6 +86,16 @@ class PasswordResetTests(unittest.TestCase):
             message = connection.send_message.call_args.args[0]
             self.assertIn("https://example.test/#reset=abc", message.get_content())
             self.assertEqual(message["To"], "user@example.test")
+
+    def test_smtp_ssl_skips_starttls(self):
+        with mock.patch.multiple(app, SMTP_USER="sender@example.test", SMTP_PASSWORD="test-only",
+                                 PUBLIC_URL="https://example.test", SMTP_SECURITY="ssl"), \
+                mock.patch("app.smtplib.SMTP_SSL") as smtp:
+            app.send_password_reset("user@example.test", "abc")
+            connection = smtp.return_value.__enter__.return_value
+            connection.starttls.assert_not_called()
+            connection.login.assert_called_once_with("sender@example.test", "test-only")
+            self.assertEqual(connection.send_message.call_args.args[0]["To"], "user@example.test")
 
     def test_reset_configuration_requires_https_origin(self):
         with mock.patch.multiple(app, SMTP_USER="sender@example.test", SMTP_PASSWORD="test-only",

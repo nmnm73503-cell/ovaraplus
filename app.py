@@ -97,11 +97,11 @@ NARDOPAY_WEBHOOK_SECRET = os.environ.get("NARDOPAY_WEBHOOK_SECRET", "").strip()
 NARDOPAY_WEBHOOK_URL = os.environ.get("NARDOPAY_WEBHOOK_URL", "").strip()
 SMTP_USER = os.environ.get("OVARA_SMTP_USER", "").strip()
 SMTP_PASSWORD = os.environ.get("OVARA_SMTP_PASSWORD", "").strip()
-# Defaults keep the historical Gmail behaviour; set these to move off Google.
-SMTP_HOST = os.environ.get("OVARA_SMTP_HOST", "smtp.gmail.com").strip()
-SMTP_PORT = int(os.environ.get("OVARA_SMTP_PORT", "587") or 587)
-# "starttls" (587), "ssl" (465) or "plain" (self-hosted relay on localhost).
-SMTP_SECURITY = os.environ.get("OVARA_SMTP_SECURITY", "starttls").strip().lower()
+# Defaults point at the hosted support mailbox so no Google account is involved.
+SMTP_HOST = os.environ.get("OVARA_SMTP_HOST", "mail.privateemail.com").strip()
+SMTP_PORT = int(os.environ.get("OVARA_SMTP_PORT", "465") or 465)
+# "ssl" (465), "starttls" (587) or "plain" (self-hosted relay on localhost).
+SMTP_SECURITY = os.environ.get("OVARA_SMTP_SECURITY", "ssl").strip().lower()
 SMTP_FROM = os.environ.get("OVARA_SMTP_FROM", "").strip()
 PUBLIC_URL = os.environ.get("OVARA_PUBLIC_URL", "").strip().rstrip("/")
 # Public support address. Shown to users and used as Reply-To so replies reach
@@ -1187,6 +1187,12 @@ def initialize_db():
                 label TEXT NOT NULL DEFAULT '',
                 last_seen TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS live_probe (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                code TEXT NOT NULL DEFAULT '',
+                ts INTEGER NOT NULL DEFAULT 0
             );
             """
         )
@@ -2624,6 +2630,23 @@ def repair_radio_live_separation(db):
     return fixed
 
 
+def prune_dead_live_channels(db):
+    """Disable live rows whose probed stream never answered.
+
+    `live_probe` holds one row per content id, written by the liveness sweep.
+    Rows that were never probed are left alone, so this is safe to re-run.
+    """
+    pruned = 0
+    for row in db.execute(
+        """SELECT c.id FROM content c
+           JOIN live_probe p ON p.id = c.id
+           WHERE c.content_type = 'live' AND c.enabled = 1 AND p.status = 'bad'"""
+    ).fetchall():
+        db.execute("UPDATE content SET enabled = 0 WHERE id = ?", (row["id"],))
+        pruned += 1
+    return pruned
+
+
 def normalize_stored_countries(db):
     updated = 0
     for row in db.execute("SELECT id, country FROM content WHERE country IS NOT NULL AND country != ''"):
@@ -3645,6 +3668,7 @@ def run_deploy_catalog_sync():
             summary["server_names_normalized"] = normalize_all_server_names(db)
             summary["countries_normalized"] = normalize_stored_countries(db)
             summary["radio_live_repaired"] = repair_radio_live_separation(db)
+            summary["dead_live_pruned"] = prune_dead_live_channels(db)
             summary["finished_at"] = now_iso()
             sync_state_set(db, "deploy_sync_running", "0")
             sync_state_set(db, "deploy_sync_last_at", summary["finished_at"])
@@ -5519,6 +5543,35 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "post": "/api/admin/catalog/radio-sync",
                 "status": "/api/admin/catalog/radio-status",
             })
+        if path == "/api/admin/catalog/live-health":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                counts = {
+                    row["status"]: row["count"]
+                    for row in db.execute(
+                        "SELECT status, COUNT(*) AS count FROM live_probe GROUP BY status"
+                    )
+                }
+                probed = sum(counts.values())
+                live_total = db.execute(
+                    "SELECT COUNT(*) FROM content WHERE content_type = 'live' AND enabled = 1"
+                ).fetchone()[0]
+                return self.send_json(200, {
+                    "probed": probed,
+                    "ok": counts.get("ok", 0),
+                    "bad": counts.get("bad", 0),
+                    "nourl": counts.get("nourl", 0),
+                    "live_enabled": live_total,
+                    "alive_ratio": round(counts.get("ok", 0) / probed, 4) if probed else None,
+                })
+        if path == "/api/admin/catalog/live-prune":
+            return self.send_json(405, {
+                "error": "Use POST to disable dead live channels.",
+                "post": "/api/admin/catalog/live-prune",
+                "status": "/api/admin/catalog/live-health",
+            })
         if path == "/api/admin/catalog/vod-bulk-status":
             user = self.require_user("admin")
             if not user:
@@ -6013,6 +6066,18 @@ class OvaraHandler(BaseHTTPRequestHandler):
 
             threading.Thread(target=_radio_job, name="radio-browser-sync-admin", daemon=True).start()
             return self.send_json(202, {"ok": True, "status": "started"})
+        if path == "/api/admin/catalog/live-prune":
+            user = self.require_user("admin")
+            if not user:
+                return
+            with connect_db() as db:
+                pruned = prune_dead_live_channels(db)
+                db.execute(
+                    "INSERT INTO audit_log (admin_user_id, content_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (user["id"], "", "Live prune", f"Disabled {pruned} dead live channels", now_iso()),
+                )
+                db.commit()
+            return self.send_json(200, {"ok": True, "pruned": pruned})
         if path == "/api/admin/catalog/vod-bulk-sync":
             user = self.require_user("admin")
             if not user:

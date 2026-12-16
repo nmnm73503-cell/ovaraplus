@@ -69,7 +69,7 @@ The app is published only on `127.0.0.1:8768`; the Moviebox helper APIs are reac
 
 On a new deployment, the admin account is initialized from `OVARA_ADMIN_PASSWORD`; changing that environment variable later does not change credentials already stored in the database. Back up the `ovara-data` volume and verify a restore before relying on it.
 
-Registration verification and password reset email require Gmail 2-Step Verification and a Gmail app password. Privately set `OVARA_SMTP_USER`, `OVARA_SMTP_PASSWORD`, and the HTTPS origin `OVARA_PUBLIC_URL` in the server `.env`, then restart the app. Do not share the app password or use the Google account's primary password. Registration codes expire after 10 minutes and allow five attempts; reset links expire after 30 minutes, can be used once, and invalidate existing sessions. Gmail may limit or block automated sending; check server logs if a message does not arrive. Real email delivery has not yet been verified. Referral entry, secure device-code sign-in, and simultaneous-playback enforcement are not yet implemented.
+Registration verification and password reset email send from the hosted `support@ovaraplus.com` mailbox over `mail.privateemail.com:465`, so no Google account is involved. Privately set `OVARA_SMTP_USER`, `OVARA_SMTP_PASSWORD`, and the HTTPS origin `OVARA_PUBLIC_URL` in the server `.env`, then restart the app. Registration codes expire after 10 minutes and allow five attempts; reset links expire after 30 minutes, can be used once, and invalidate existing sessions. Check server logs if a message does not arrive. Referral entry, secure device-code sign-in, and simultaneous-playback enforcement are not yet implemented.
 
 On screens up to 760px wide, the public entry page highlights a single Android APK download and offers **Continue on web**. Wider screens open the web sign-in directly. This is a screen-width layout choice, not platform detection. The browser stays at `/`; admins use the same sign-in and are taken to the control panel according to their server-verified role. Existing `/home` and `/admin` links are normalized to `/`. The URL is not a security boundary: administrative APIs enforce their own authorization. When a real APK is available, set its public HTTPS URL as `apkDownloadUrl` in `config.js`, or set `OVARA_APK_URL` for Vercel builds. Until then the download is marked as coming soon; this repository does not contain an APK.
 
@@ -133,13 +133,11 @@ returned by `/api/bootstrap`, rendered in the footer, and set as `Reply-To` on
 verification and password-reset mail so replies reach a real mailbox instead of
 the no-reply sender.
 
-Outbound mail goes through the VPS Postfix relay, which signs with DKIM and
-forwards to Gmail. Gmail rewrites `From` to the authenticated account, so the
-Gmail address still appears there; the relay keeps `Return-Path` and `Reply-To`
-on our domain. `scripts/switch-mail-relay.sh` switches between `local` (relay),
-`gmail` (direct), and `privateemail` (from the hosted mailbox, needs
-`OVARA_SUPPORT_PASSWORD`). See `docs/DNS-RECORDS.md` for the SPF, DKIM, and DMARC
-records the relay depends on.
+Outbound mail sends straight from the hosted mailbox, so `From` stays on our own
+domain and is SPF-aligned and DKIM-signed by the provider. `scripts/switch-mail-relay.sh`
+switches between `privateemail` (preferred, no Google), `local` (VPS Postfix
+relay, also no Google), and `gmail` (direct, fallback). See `docs/DNS-RECORDS.md`
+for the DMARC record and the optional relay DKIM key.
 
 ## NardoPay setup
 

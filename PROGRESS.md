@@ -138,3 +138,17 @@ The 8,055 `vod-tvmaze-*` series that still had no `embed` server were unplayable
 UI verification this round: the intro timeline was confirmed correct by pausing animations and driving `currentTime` (the integrated browser tab reports `visibilityState: "hidden"`, so the compositor never advances the clock on its own). Toast tones resolve to the palette (`success` green, `error` coral, `info` accent). Catalog cards carry the `card-in` animation at 0.38s with `fill: both`. The studio panel lays out as a two-column grid at 1440x900 with no horizontal overflow. Two unescaped `innerHTML` sinks (`plan.note`, `status.host_allowlist`) were wrapped in `escapeHTML`.
 
 Production visible counts after the backfill: 30,343 movies / 24,289 series.
+
+## 2026-12-16 Live liveness sweep, dead-channel pruner, clean release
+
+The container is being killed by something outside compose roughly every 20 minutes (exit 137, `hasBeenManuallyStopped=true`), which wipes `/tmp` and kills any detached job. Long-running work now lives on the `/data` volume (`/data/reprobe.py`, `/data/harvest.py`, `/data/resolve_series.py`) and a host-side supervisor (`/tmp/sup.sh`) restarts the reprobe after each recreation.
+
+The release dir `release-20261216-csp-btcpay` turned out to be a broken mix: `app.py`/`app.js`/`index.html` were current but `styles.css`, `vod_catalog.py`, `catalog_metadata.py` and `catalog_sources.py` were stale, so the container was missing the `media-*` regex fix, the palette tokens, the paged VOD collector and the 297-source list. Replaced with `release-20261216-clean`, built from `git archive HEAD` and deployed with `docker compose -p ovara up -d --force-recreate`. All four files verified matching local; APK serves 21,150 bytes.
+
+Full liveness sweep of all 77,249 live rows (64 workers, resumable, writes `live_probe`): 72,235 ok / 5,005 bad / 9 nourl — 93.5% alive. A second pass re-probes only the failures with a longer timeout and retries; 4,937 were still bad after it, so the dead set is real rather than transient.
+
+Added a permanent pruner: `live_probe` table in the schema, `prune_dead_live_channels()` (disables only rows that were actually probed and failed, so unprobed rows are untouched and re-running is safe), a `dead_live_pruned` count in the deploy sync summary, and `GET /api/admin/catalog/live-health` plus `POST /api/admin/catalog/live-prune`. Covered by `tests/test_live_prune.py` (3 tests: only-probed-dead, idempotence, re-enable after recovery).
+
+Series identity: a fuzzy Cinemeta pass resolved 656 more `vod-tvmaze-*` rows and wrote the `tt` id back into `tvmaze_metadata` (19,961 rows backfilled), taking production series from 25,059 to 25,968 visible. 3,247 remain, almost all regional shows Cinemeta does not carry.
+
+Suite green at 107/107.

@@ -135,30 +135,20 @@ Changes:
 
 ## 6. Layer 5 — Email and OTP de-linking
 
-Right now every verification code and reset link leaves through `smtp.gmail.com`. That means: Google sees your volume, your customer addresses, and your sending times, and the account is phone-verified.
+**Current state (2026-12-16):** the mailbox is `support@ovaraplus.com` on Namecheap Private Email, MX and SPF already moved there, and the app's SMTP defaults now point at `mail.privateemail.com:465` (SSL). The live env still relays through the local Postfix→Gmail smarthost, so `From` is still rewritten to `ovaraplus@gmail.com` until the mailbox password is supplied and `scripts/switch-mail-relay.sh privateemail '<password>'` is run. Google is out of the DNS path (VPS resolvers are Cloudflare/Quad9). The address is also the public contact (`OVARA_SUPPORT_EMAIL`), shown in the footer and set as `Reply-To`, and the BTCPay admin account was moved onto it and marked confirmed. DMARC is still unpublished — see `docs/DNS-RECORDS.md`.
 
-Three options, ranked:
+Options, ranked:
 
-1. **Privacy mail provider on your own domain** (Migadu, MXroute — both accept crypto). Real SMTP, no Google, DKIM under your control. **Recommended.**
+1. **Send from the Private Email mailbox** — already provisioned, no Google anywhere in the path. **This is the target state.**
 2. **Self-hosted MTA** (Mailcow) on the VPS. Full control, but IP reputation and deliverability are painful.
-3. **Keep Gmail** with an app password. Fastest, weakest.
+3. **Keep the Gmail relay** as a documented fallback only.
 
 Regardless of choice:
 
-- ~~Make SMTP host/port/user configurable~~ — **done.** `OVARA_SMTP_HOST`, `OVARA_SMTP_PORT`, `OVARA_SMTP_SECURITY`, `OVARA_SMTP_FROM`. Defaults still reproduce Gmail, so nothing breaks until you switch.
+- ~~Make SMTP host/port/user configurable~~ — **done.** `OVARA_SMTP_HOST`, `OVARA_SMTP_PORT`, `OVARA_SMTP_SECURITY`, `OVARA_SMTP_FROM`. Defaults now point at Private Email.
 - SPF, DKIM, DMARC on the sending domain.
 - **TOTP for admin login.** Email OTP is a weak second factor; do not rely on it for admin.
 - Never send from the same address that receives provider notices.
-
-**Current state (2026-12-16):** mail is hosted at Namecheap Private Email on
-`support@ovaraplus.com`, and the app sends through a local Postfix relay that
-DKIM-signs and forwards to Gmail. `support@ovaraplus.com` is the public contact
-(`OVARA_SUPPORT_EMAIL`), shown in the footer and set as `Reply-To`. Gmail still
-rewrites `From` to the Gmail account, so the Gmail address is visible there
-until a verified Gmail "Send mail as" alias exists. The Private Email mailbox
-password is not yet known, so the `privateemail` relay mode is unused. SPF now
-authorises Private Email only and must be extended with `include:_spf.google.com`
-— see `docs/DNS-RECORDS.md`.
 
 ---
 
