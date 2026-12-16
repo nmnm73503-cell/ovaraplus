@@ -14,6 +14,7 @@ This is the recovery path for the day the VPS is seized, wiped, or dies.
 | `.env`, `NP.env` | SMTP and payment credentials |
 | `catalog-tags/` | Generated tag data, slow to rebuild |
 | git `HEAD` | Code as deployed |
+| Production DB on the VPS | The live copy, pulled nightly by `backup-vps.sh` |
 
 ## The shape of it
 
@@ -57,12 +58,30 @@ sudo umount /mnt/ovara-key
 
 ```bash
 sudo ./scripts/backup.sh --verify
+sudo ./scripts/backup-vps.sh --verify
 ```
 
 `--verify` decrypts the archive it just wrote and checks it. Use it for every
 manual run. The nightly timer uses it too.
 
 The script mounts what it needs and unmounts on exit, including on failure.
+
+### Production data
+
+`backup.sh` only covers the laptop's copy of the database. The live site writes
+to a different file on the VPS, so `backup-vps.sh` pulls a snapshot of it over
+SSH and encrypts it here. It uses the same keyfile and the same disk, and it
+refuses to run if the snapshot fails its integrity check.
+
+The snapshot is taken with SQLite's online backup API inside the container, so
+it is consistent even while the site is serving. It is staged in `/root` on the
+VPS, pulled, then deleted there — the VPS keeps no copy.
+
+Verify a pulled archive with:
+
+```bash
+sudo ./scripts/verify-vps-backup.sh
+```
 
 ## Restoring
 
@@ -123,6 +142,8 @@ before trusting it.
 - **The passphrase is on the same stick as the keyfile.** Convenience over
   separation. The typed LUKS passphrase is the fallback.
 - **Nothing backs up the VPS itself.** Only the data. Rebuild from git.
+- **The VPS pull is not off-site either.** It lands on the same disk as
+  everything else, so it survives a VPS loss but not a house fire.
 - **The archive passphrase is the LUKS keyfile.** One secret protects both
   layers, so a leaked keyfile opens the disk *and* the archives. Acceptable
   while the stick stays offline; split them if that changes.

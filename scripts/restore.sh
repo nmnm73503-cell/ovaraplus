@@ -21,11 +21,17 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 [[ "$(id -u)" -eq 0 ]] || die "run as root"
 
 KEY_PART="$(lsblk -lno NAME,LABEL,TYPE | awk '$2=="ovara-key" && $3=="part"{print "/dev/"$1; exit}')"
-[[ -n "$KEY_PART" ]] || die "security key stick not found (label ovara-key)"
-mkdir -p "$KEY_MOUNT"
-mountpoint -q "$KEY_MOUNT" || mount -o ro "$KEY_PART" "$KEY_MOUNT"
-KEYFILE="$KEY_MOUNT/backup.key"
-[[ -r "$KEYFILE" ]] || die "keyfile missing on the stick"
+KEYFILE=""
+if [[ -n "$KEY_PART" ]]; then
+  mkdir -p "$KEY_MOUNT"
+  mountpoint -q "$KEY_MOUNT" || mount -o ro "$KEY_PART" "$KEY_MOUNT"
+  KEYFILE="$KEY_MOUNT/backup.key"
+  [[ -r "$KEYFILE" ]] || die "keyfile missing on the stick"
+else
+  KEYFILE="$REPO_DIR/secrets/backup.key"
+  [[ -r "$KEYFILE" ]] || die "no key stick and no $KEYFILE"
+  log "key stick absent, using repo keyfile"
+fi
 
 BACKUP_PART="$(lsblk -lno NAME,LABEL,TYPE | awk '$2=="ovara-backup" && $3=="part"{print "/dev/"$1; exit}')"
 [[ -n "$BACKUP_PART" ]] || die "backup disk not found (label ovara-backup)"
