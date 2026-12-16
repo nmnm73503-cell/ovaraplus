@@ -130,3 +130,11 @@ Also backfilled embed servers onto 14,352 production tvmaze rows (they only carr
 The tvmaze visibility branches keyed on `metadata_source = 'tvmaze'`, but 5,032 series rows are `vod-tvmaze-*` with `metadata_source = 'cinemeta'` (they were re-sourced after the tvmaze import). They were invisible purely because of that column. All three tvmaze branches (`VERIFIED_VOD_METADATA_SQL` genre clause, its source clause, `IMDB_IDENTIFIED_VOD_SQL`, and `verified_imdb_id()`) now key on the `vod-tvmaze-<id>` row id plus the `tvmaze_metadata.imdb_id` map instead of `metadata_source`.
 
 Production visible counts after the change: 30,343 movies / 20,147 series (both gates still sub-second). Local: 37,786 movies / 23,992 series. Suite green at 103/103.
+
+## 2026-12-16 Series identity backfill and UI verification
+
+The 8,055 `vod-tvmaze-*` series that still had no `embed` server were unplayable. `tvmaze_metadata` has no IMDb id for 8,365 of its rows, so the earlier `_servers()` backfill could not touch them. Two passes resolved identities through Cinemeta's `search=` rail instead: an exact-title pass (2,840 resolved) and a fuzzy pass that also accepts compacted titles and single-hit substring matches (690 resolved). Both write the resolved `tt` id back into `tvmaze_metadata` so the visibility gate can see it. 3,832 rows remain, almost all regional or one-off shows Cinemeta does not carry.
+
+UI verification this round: the intro timeline was confirmed correct by pausing animations and driving `currentTime` (the integrated browser tab reports `visibilityState: "hidden"`, so the compositor never advances the clock on its own). Toast tones resolve to the palette (`success` green, `error` coral, `info` accent). Catalog cards carry the `card-in` animation at 0.38s with `fill: both`. The studio panel lays out as a two-column grid at 1440x900 with no horizontal overflow. Two unescaped `innerHTML` sinks (`plan.note`, `status.host_allowlist`) were wrapped in `escapeHTML`.
+
+Production visible counts after the backfill: 30,343 movies / 24,289 series.

@@ -2287,7 +2287,7 @@ function renderPlans(account = null) {
   $("#plans-grid").innerHTML = planData.map((plan, index) => `
     <article class="plan-card ${index === 1 ? "featured" : ""}">
       <div class="plan-label">${escapeHTML(plan.label)}</div><div class="plan-price">${escapeHTML(plan.price)}<small> ${escapeHTML(plan.period)}</small></div>
-      <p class="plan-note">${plan.note}</p>
+      <p class="plan-note">${escapeHTML(plan.note)}</p>
       ${railButtons(plan, index)}
     </article>`).join("");
   $$("[data-subscribe]").forEach((button) => button.addEventListener("click", () => subscribe(button.dataset.subscribe, button.dataset.rail)));
@@ -2411,7 +2411,7 @@ async function loadFgcodeStatus() {
     const moviebox = status.moviebox_configured
       ? `<strong>VOD APIs</strong> · ${apis || "configured"}${hosts ? ` · hosts ${escapeHTML(hosts)}` : ""}`
       : "<strong>VOD</strong> · configure an authorized wrapper in server <code>.env</code>";
-    $("#fgcode-status").innerHTML = `${moviebox} · <strong>IPTV-org</strong> live TV only · ${status.host_allowlist.join(", ") || "publish only sources you may distribute"}`;
+    $("#fgcode-status").innerHTML = `${moviebox} · <strong>IPTV-org</strong> live TV only · ${escapeHTML(status.host_allowlist.join(", ")) || "publish only sources you may distribute"}`;
     void loadVodMetadataStatus();
     void loadVodCatalogStatus();
   } catch (error) {

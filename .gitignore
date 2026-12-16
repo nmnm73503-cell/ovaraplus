@@ -29,3 +29,6 @@ ovara.sqlite3-wal
 
 # Wallet seed (never commit)
 secrets/
+.iso/
+.tmpwork/
+.luks-pass.tmp
