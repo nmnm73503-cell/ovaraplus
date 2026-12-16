@@ -2396,13 +2396,21 @@ EXISTS (
 
 VERIFIED_VOD_METADATA_SQL = """
 metadata_status = 'verified'
-AND CASE WHEN json_valid(genres_json) THEN
-    CASE WHEN json_type(genres_json) = 'array' THEN json_array_length(genres_json) > 0 ELSE 0 END
-    ELSE 0 END
+AND (
+    CASE WHEN json_valid(genres_json) THEN
+        CASE WHEN json_type(genres_json) = 'array' THEN json_array_length(genres_json) > 0 ELSE 0 END
+        ELSE 0 END
+    OR (content_type = 'series'
+        AND id GLOB 'vod-tvmaze-[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*'
+        AND CAST(substr(id, 12) AS INTEGER) IN (
+            SELECT tm.tvmaze_id FROM tvmaze_metadata AS tm
+            WHERE tm.imdb_id GLOB 'tt[0-9]*' AND substr(tm.imdb_id, 3) NOT GLOB '*[^0-9]*'
+        ))
+)
 AND (
     (content_type = 'movie' AND metadata_source = 'wikidata' AND metadata_match_score BETWEEN 0.99 AND 1.0)
     OR (content_type IN ('movie', 'series') AND metadata_source = 'tmdb' AND COALESCE(tmdb_id, '') != '')
-    OR (content_type = 'series' AND metadata_source = 'tvmaze'
+    OR (content_type = 'series'
         AND id GLOB 'vod-tvmaze-[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
     OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
         AND id GLOB 'vod-imdb-tt[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
@@ -2420,16 +2428,22 @@ IMDB_IDENTIFIED_VOD_SQL = """
           AND wm.status IN ('matched', 'no_supported_genre')
           AND wm.imdb_id GLOB 'tt[0-9]*' AND substr(wm.imdb_id, 3) NOT GLOB '*[^0-9]*'
     ))
-    OR (content_type = 'series' AND metadata_source = 'tvmaze' AND metadata_status = 'verified'
-        AND EXISTS (
-            SELECT 1 FROM tvmaze_metadata AS tm
-            WHERE content.id = 'vod-tvmaze-' || tm.tvmaze_id
-              AND tm.imdb_id GLOB 'tt[0-9]*' AND substr(tm.imdb_id, 3) NOT GLOB '*[^0-9]*'
+    OR (content_type = 'series' AND metadata_status = 'verified'
+        AND id GLOB 'vod-tvmaze-[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*'
+        AND CAST(substr(id, 12) AS INTEGER) IN (
+            SELECT tm.tvmaze_id FROM tvmaze_metadata AS tm
+            WHERE tm.imdb_id GLOB 'tt[0-9]*' AND substr(tm.imdb_id, 3) NOT GLOB '*[^0-9]*'
         ))
     OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
         AND id GLOB 'vod-imdb-tt[0-9]*' AND substr(id, 12) NOT GLOB '*[^0-9]*')
     OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
         AND metadata_status = 'verified' AND id GLOB 'vod-archive-*')
+    OR (content_type IN ('movie', 'series') AND metadata_source = 'cinemeta'
+        AND metadata_status = 'verified' AND id GLOB 'media-*'
+        AND EXISTS (
+            SELECT 1 FROM json_each(content.servers_json) AS media_server
+            WHERE COALESCE(json_extract(media_server.value, '$.ref'), '') GLOB 'tt[0-9]*'
+        ))
 )
 """
 
@@ -2437,6 +2451,11 @@ IMDB_IDENTIFIED_VOD_SQL = """
 def verified_imdb_id(db, row):
     if row["metadata_source"] == "cinemeta" and re.fullmatch(r"vod-imdb-tt\d+", row["id"] or ""):
         return row["id"][len("vod-imdb-"):]
+    if row["metadata_source"] == "cinemeta" and (row["id"] or "").startswith("media-"):
+        for server in json.loads(row["servers_json"] or "[]"):
+            ref = str(server.get("ref") or "")
+            if re.fullmatch(r"tt\d+", ref):
+                return ref
     if row["content_type"] == "movie":
         match = db.execute(
             """SELECT imdb_id FROM wikidata_movie_metadata
@@ -2444,8 +2463,7 @@ def verified_imdb_id(db, row):
                  AND status IN ('matched', 'no_supported_genre')""",
             (row["id"], row["title"], row["release_year"]),
         ).fetchone()
-    elif (row["content_type"] == "series" and row["metadata_source"] == "tvmaze"
-          and row["metadata_status"] == "verified"
+    elif (row["content_type"] == "series" and row["metadata_status"] == "verified"
           and re.fullmatch(r"vod-tvmaze-\d+", row["id"] or "")):
         match = db.execute(
             "SELECT imdb_id FROM tvmaze_metadata WHERE tvmaze_id = ?",
@@ -2471,7 +2489,7 @@ def verified_vod_shelf(db, content_type, page_size, page, genre=""):
     for row in cursor:
         item = catalog_item_from_row(row, False)
         tags = item["tags"]
-        if not tags or (genre and not any(tag["value"].casefold() == genre.casefold() for tag in tags)):
+        if genre and not any(tag["value"].casefold() == genre.casefold() for tag in tags):
             continue
         if skipped < (page - 1) * page_size:
             skipped += 1

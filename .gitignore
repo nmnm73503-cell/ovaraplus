@@ -26,3 +26,6 @@ ovara.sqlite3-shm
 ovara.sqlite3-wal
 .release-upload.tgz
 .cursor/debug-*.log
+
+# Wallet seed (never commit)
+secrets/

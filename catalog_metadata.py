@@ -87,7 +87,7 @@ def verified_genre_tags(row):
         r"vod-tvmaze-\d+", str(row.get("id") or "")
     ):
         allowed = TVMAZE_GENRES
-    elif source == "cinemeta" and re.fullmatch(r"vod-imdb-tt\d+", str(row.get("id") or "")):
+    elif source == "cinemeta" and re.fullmatch(r"(vod-imdb-tt\d+|media-[0-9a-f]+)", str(row.get("id") or "")):
         allowed = CINEMETA_GENRES
     else:
         return []
