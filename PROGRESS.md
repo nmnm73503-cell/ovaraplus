@@ -178,3 +178,5 @@ The "container is killed every 20 minutes" mystery is solved, and it was never a
 `app.py` now installs SIGTERM/SIGINT handlers that call `server.shutdown()` on a thread, so in-flight requests drain and the process exits 0. `docker-compose.yml` gained `stop_grace_period: 30s`. `tests/test_signal_shutdown.py` boots the real server, sends SIGTERM and asserts exit 0; it fails with `-15` when the handlers are removed. Suite green at 109/109.
 
 The box is 1 vCPU with `bitcoind` at 46% CPU and 54% RAM, so deploys are slow, but nothing is killing the app.
+
+Verified in production: `docker stop` now returns exit 0 (was 137), and the container has held 22+ minutes with `RestartCount=0` and health 200 — previously it never survived that long. Deployed as `release-20261216-sigterm`.
