@@ -1348,6 +1348,15 @@ def initialize_db():
             )
             if not configured_password:
                 print(f"\nOvara+ local admin: {email}\nTemporary password: {password}\nSave it now; it is not shown again.\n", flush=True)
+        else:
+            # The env var is authoritative. Without this an admin row created
+            # before the var was set keeps a password nobody knows.
+            configured_password = os.environ.get("OVARA_ADMIN_PASSWORD")
+            if configured_password:
+                row = db.execute("SELECT id, password_hash FROM users WHERE username = 'admin' AND role = 'admin'").fetchone()
+                if row and not verify_password(configured_password, row["password_hash"]):
+                    db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash(configured_password), row["id"]))
+                    print("Ovara+ admin password synced from OVARA_ADMIN_PASSWORD.", flush=True)
         repair_vod_catalog(db)
 
 
