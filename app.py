@@ -3057,6 +3057,81 @@ def run_moviebox_catalog_sync():
         print("[moviebox-sync] failed:", error, flush=True)
 
 
+CATALOG_COUNTS_TTL = 120
+_CATALOG_COUNTS_CACHE = {"ts": 0.0, "counts": None}
+_CATALOG_COUNTS_LOCK = threading.Lock()
+_CATALOG_COUNTS_REFRESHING = threading.Event()
+
+
+def _compute_catalog_counts():
+    """Expensive: json_each + correlated metadata scans. Runs off the request path."""
+    counts = {kind: 0 for kind in ("live", "movie", "series", "radio")}
+    with connect_db() as db:
+        for kind in ("movie", "series"):
+            counts[kind] = db.execute(
+                f"""SELECT COUNT(*) FROM content
+                    WHERE enabled = 1 AND content_type = ?
+                      AND {PLAYABLE_VOD_SOURCE_SQL} AND {IMDB_IDENTIFIED_VOD_SQL}""",
+                (kind,),
+            ).fetchone()[0]
+        counts["radio"] = section_catalog_count(db, "radio")
+        counts["live"] = section_catalog_count(db, "live")
+        counts["total"] = counts["live"] + counts["movie"] + counts["series"] + counts["radio"]
+        sync_state_set(db, "catalog_counts_json", json.dumps(counts))
+        sync_state_set(db, "catalog_counts_at", str(int(time.time())))
+        db.commit()
+    return counts
+
+
+def _refresh_catalog_counts_async():
+    if _CATALOG_COUNTS_REFRESHING.is_set():
+        return
+    _CATALOG_COUNTS_REFRESHING.set()
+
+    def worker():
+        try:
+            counts = _compute_catalog_counts()
+            with _CATALOG_COUNTS_LOCK:
+                _CATALOG_COUNTS_CACHE["counts"] = counts
+                _CATALOG_COUNTS_CACHE["ts"] = time.time()
+        except Exception as error:
+            print("[catalog-counts] refresh failed:", error, flush=True)
+        finally:
+            _CATALOG_COUNTS_REFRESHING.clear()
+
+    threading.Thread(target=worker, name="catalog-counts", daemon=True).start()
+
+
+def catalog_counts(db):
+    """Cached catalog counts. Never blocks on the expensive queries when warm."""
+    now = time.time()
+    with _CATALOG_COUNTS_LOCK:
+        cached = _CATALOG_COUNTS_CACHE["counts"]
+        fresh = cached is not None and now - _CATALOG_COUNTS_CACHE["ts"] < CATALOG_COUNTS_TTL
+    if fresh:
+        return dict(cached)
+    if cached is not None:
+        _refresh_catalog_counts_async()
+        return dict(cached)
+    raw = sync_state_get(db, "catalog_counts_json", "")
+    if raw:
+        try:
+            persisted = json.loads(raw)
+            if isinstance(persisted, dict) and "total" in persisted:
+                with _CATALOG_COUNTS_LOCK:
+                    _CATALOG_COUNTS_CACHE["counts"] = persisted
+                    _CATALOG_COUNTS_CACHE["ts"] = float(sync_state_get(db, "catalog_counts_at", "0") or 0)
+                _refresh_catalog_counts_async()
+                return dict(persisted)
+        except (json.JSONDecodeError, ValueError):
+            pass
+    counts = _compute_catalog_counts()
+    with _CATALOG_COUNTS_LOCK:
+        _CATALOG_COUNTS_CACHE["counts"] = counts
+        _CATALOG_COUNTS_CACHE["ts"] = time.time()
+    return dict(counts)
+
+
 def start_moviebox_sync_background():
     if MOVIEBOX_SYNC and MOVIEBOX_SYNC_ON_START:
         threading.Thread(target=run_moviebox_catalog_sync, name="moviebox-catalog-sync", daemon=True).start()
@@ -5154,28 +5229,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     content_query + " ORDER BY content_type, country, title",
                     content_params,
                 ).fetchall()
-                content_counts = {kind: 0 for kind in ("live", "movie", "series", "radio")}
-                for count_row in db.execute(
-                    "SELECT content_type, COUNT(*) AS count FROM content WHERE enabled = 1 GROUP BY content_type"
-                ):
-                    if is_admin and count_row["content_type"] in content_counts:
-                        content_counts[count_row["content_type"]] = count_row["count"]
-                    elif count_row["content_type"] == "live":
-                        content_counts["live"] = count_row["count"]
-                for kind in ("movie", "series"):
-                    content_counts[kind] = db.execute(
-                        f"""SELECT COUNT(*) FROM content
-                            WHERE enabled = 1 AND content_type = ?
-                              AND {PLAYABLE_VOD_SOURCE_SQL} AND {IMDB_IDENTIFIED_VOD_SQL}""",
-                        (kind,),
-                    ).fetchone()[0]
-                content_counts["radio"] = section_catalog_count(db, "radio")
-                content_counts["live"] = section_catalog_count(db, "live")
+                content_counts = catalog_counts(db)
                 content_counts["total"] = (
-                    content_counts["live"]
-                    + content_counts["movie"]
-                    + content_counts["series"]
-                    + content_counts["radio"]
+                    content_counts.get("live", 0)
+                    + content_counts.get("movie", 0)
+                    + content_counts.get("series", 0)
+                    + content_counts.get("radio", 0)
                 )
                 active = False
                 if is_admin:
@@ -6566,6 +6625,7 @@ if __name__ == "__main__":
     start_vod_bulk_sync_background()
     start_vod_catalog_sync_background()
     threading.Thread(target=_warm_omdb_shelves, name="omdb-warm", daemon=True).start()
+    _refresh_catalog_counts_async()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
     port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))
     display_host = host
@@ -6577,12 +6637,24 @@ if __name__ == "__main__":
     print(f"Open on this network at http://{display_host}:{port}")
     print("Demo mode only. Do not expose this prototype to the internet.")
     server = ThreadingHTTPServer((host, port), OvaraHandler)
+    # Default backlog is 5; nginx bursts past that during deploys and gets 502s.
+    server.request_queue_size = 128
 
     # PID 1 in a container ignores SIGTERM with the default disposition, so
     # docker waits out the grace period and SIGKILLs us (exit 137). Handling it
     # lets in-flight requests finish and the process exit 0.
     def _shutdown(signum, frame):
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        def stop():
+            server.shutdown()
+            # concurrent.futures joins its workers from an atexit hook, and a
+            # catalog fetch can hold that for a minute. Let in-flight requests
+            # settle, then leave without waiting for the pool.
+            time.sleep(2)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
+
+        threading.Thread(target=stop, name="shutdown", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
