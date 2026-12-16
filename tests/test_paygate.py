@@ -332,9 +332,9 @@ class PayGateConfigTests(unittest.TestCase):
                 with self.subTest(field=field), mock.patch.object(app, field, value):
                     self.assertFalse(app.paygate_configured())
 
-    def test_checkout_url_carries_domain_and_encoded_address(self):
+    def test_checkout_url_carries_domain_and_raw_address(self):
         plan = {"usd_amount": 24}
-        wallet = {"address_in": "enc/addr=="}
+        wallet = {"address_in": "enc%2Faddr%3D%3D"}
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.read.return_value = json.dumps(wallet).encode()
@@ -349,11 +349,12 @@ class PayGateConfigTests(unittest.TestCase):
         requested = urlopen.call_args[0][0]
         self.assertIn("callback=https%3A%2F%2Fovaraplus.com%2Fapi%2Fwebhooks%2Fpaygate%3Forder%3Dorder-123", requested.full_url)
         self.assertEqual(requested.get_header("User-agent"), app.PAYGATE_USER_AGENT)
-        self.assertEqual(address_in, "enc/addr==")
+        self.assertEqual(address_in, "enc%2Faddr%3D%3D")
         self.assertTrue(checkout.startswith("https://pay.ovaraplus.com/pay.php?"))
         self.assertIn("amount=24.00", checkout)
         self.assertIn("domain=pay.ovaraplus.com", checkout)
-        self.assertIn("address=enc%2Faddr%3D%3D", checkout)
+        # PayGate already encodes address_in; re-encoding breaks its provider links.
+        self.assertIn("address=enc%2Faddr%3D%3D&", checkout)
 
 
 if __name__ == "__main__":

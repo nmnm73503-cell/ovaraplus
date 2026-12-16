@@ -1125,8 +1125,9 @@ def create_paygate_checkout(order_id, plan, email):
     address_in = str(wallet.get("address_in") or "").strip() if isinstance(wallet, dict) else ""
     if not address_in:
         raise ValueError("PayGate did not return a receiving address.")
-    checkout = f"https://{PAYGATE_CHECKOUT_DOMAIN}/pay.php?" + urllib.parse.urlencode({
-        "address": address_in,
+    # PayGate hands back `address_in` already percent-encoded, so it is spliced in
+    # raw; re-encoding it makes pay.php's provider links 400.
+    checkout = f"https://{PAYGATE_CHECKOUT_DOMAIN}/pay.php?address={address_in}&" + urllib.parse.urlencode({
         "amount": f"{Decimal(str(plan['usd_amount'])):.2f}",
         "email": email,
         "currency": PAYGATE_INVOICE_CURRENCY,
