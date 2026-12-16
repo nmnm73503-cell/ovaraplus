@@ -192,3 +192,17 @@ The live catalog could only shrink: `prune_dead_live_channels` disabled 3,551 de
 The APK was 404 through nginx the whole time — the `$uri` allowlist never included `download/`, so only the direct upstream port served it. Added `download/[A-Za-z0-9._-]+[.](?:apk|idsig)$` and synced the live config back into `deploy/nginx/ovaraplus.conf`, which had drifted. Also raised the accept backlog from 5 to 128 and added `proxy_next_upstream error timeout http_502 http_503` so a restart retries instead of surfacing a 502.
 
 Deployed as `release-20261216-livesync`. Suite 117/117.
+
+## Probing the unprobed live backlog, and the saturated harvest
+
+5,468 enabled live channels had no `live_probe` row. They were imported by the live sync and never checked, and because `prune_dead_live_channels` joins `live_probe`, the pruner could not see them — they stayed enabled whether or not they played. A 40-sample probe returned 40/40 `ok`, so they were alive, just invisible to the health machinery.
+
+`probe_live_channels` now drains that backlog in bounded batches (400 rows, 24 workers, 12s timeout, 2 attempts), records a verdict, then prunes. It runs on a `live-probe` thread at startup and every 3h, and is exposed at `POST /api/admin/catalog/live-probe`; `/api/admin/catalog/live-health` now reports `unprobed` and the last sweep. After the first pass the sweep also re-checks the oldest verdicts, so a channel that dies later is caught instead of sitting enabled forever.
+
+First sweep: 1,200 probed, 318 dead pruned, 0 false positives on the live ones.
+
+The host supervisor was restarting `harvest.py` every 2 minutes while the catalog was saturated — `done 0 2450 81144` on every run, 29 runs, ~2 minutes of CPU each for nothing. It now waits 6h after a barren run and 2m after a productive one, and `reprobe.py` is retired because the app owns probing.
+
+The APK was also stale (01:01 build against 13:07 web assets). Rebuilt at versionCode 2 / 1.1.0 and verified the served bytes hash-match the build.
+
+Deployed as `release-20261216-liveprobe`. Suite 127/127.
