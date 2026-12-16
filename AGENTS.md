@@ -70,3 +70,38 @@ number moved, the endpoint returned 200, or the test went green — and that evi
 Do not ask the user to choose between reasonable options. Pick one, state the assumption in one
 line, continue. Ask only when two paths are genuinely irreversible and differ in outcome (e.g.
 "delete the catalog" vs "keep it").
+
+## 11. No loops — two strikes, then change approach
+
+Never run the same command, probe, or fix more than **twice** expecting a different result. If the
+second attempt produces the same output as the first:
+
+1. **Change the method** — a different endpoint, tool, header, or code path. Not the same probe
+   with tweaked parameters.
+2. **Or change the timescale** — if the thing genuinely needs time (rate-limit cooldown, remote
+   job, cache expiry), record the wait in the ledger as a `blocked` step with a resume condition
+   (e.g. "retry after 20:00 UTC") and move to another step. Never busy-wait or poll in a loop.
+3. **Or park it** — write the finding to the ledger (`blocked` with reason) and pick the next
+   unblocked step. A blocked step is a valid outcome; a repeated identical probe is not.
+
+Evidence rule: before attempt #2, quote attempt #1's result in the ledger. Before any attempt #3,
+you must be able to name what is *different* about it — otherwise it is a loop and it stops.
+
+## 12. Credits are money — every tool call must earn its keep
+
+Every tool call costs the user real credits. Treat each one like a purchase: if you cannot say
+what result it will produce or what decision it will inform, **do not make it**.
+
+- **No exploratory calls.** No "let me check", no re-reading files already in context, no
+  re-running a command whose output is already recorded in the ledger. Quote the ledger instead.
+- **Batch, don't trickle.** Combine independent reads/probes into one call. One `ls` + one `grep`
+  beats five separate calls.
+- **Recon has a budget.** Investigation of an external service (scraping, probing, token chains)
+  gets a hard cap of ~10 tool calls. If the answer hasn't emerged by then, write what IS known to
+  the ledger, pick the best-supported option, and ship it. Perfect information is not required —
+  a working result is.
+- **Results over process.** A step is only worth doing if it moves a number, fixes a symptom, or
+  unblocks a step that does. If a step's only outcome is "now we know more", fold it into the step
+  that acts on that knowledge.
+- **Before any long chain** (build, deploy, multi-probe recon), state in one line what success
+  looks like. If the chain can't reach that outcome, shorten it or skip it.
