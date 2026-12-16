@@ -7,28 +7,24 @@ State when this was written:
 - GRUB 2.12 luks2.mod has NO argon2 -> GRUB keyslot MUST be pbkdf2
 - the 4 GB stick is ALREADY WRITTEN with a verified Mint 22 ISO (sha256 7a04b548...f29b8f)
 - the LUKS keyfile is at `secrets/backup.key` in the repo (sha256 d7e4e9f4...21d89b)
+- the rollback image is COMPLETE and verified (see 0a)
+- recovery artifacts are on the backup disk under `runbook/`
 
 ## 0. Boot the live USB
 Stick is already written with the Mint ISO. Boot it (F12 / Boot0001 entry).
 Open a terminal. Become root: `sudo -i`
 
-### 0a. The rollback image is INCOMPLETE
-`root-image/root.img.zst` was truncated when the drive fell off the USB bus and
-fails `zstd -t`. Before encrypting, either re-take it (step 2a) or accept the risk.
-Re-taking is ~1 h and is the only real safety net for a 227 GB in-place rewrite.
+### 0a. The rollback image is READY
+`root-image/root.img.zst` is a full 244,544,700,416-byte image of the root
+partition. It passes `zstd -t` and its sha256 is recorded in
+`root-image/root.img.zst.sha256`. Nothing to re-take — go to step 1.
 
 ### 0b. Stop the drive sleeping mid-write
 ```
 hdparm -B 255 /dev/<BACKUP>
 ```
-Then re-take the image:
-```
-mkdir -p /mnt/root-image
-dd if=/dev/<ROOTPART> bs=8M conv=sparse status=progress \
-  | zstd -3 -T6 > /mnt/root-image/root.img.zst
-zstd -t /mnt/root-image/root.img.zst && sha256sum /mnt/root-image/root.img.zst
-```
-Do not continue until `zstd -t` passes.
+The drive drops off the USB bus under sustained load when APM is on. Do this
+before any long write, including the rollback in the last section.
 
 ## 1. Identify devices — RE-CHECK, letters move
 ```
@@ -36,12 +32,14 @@ lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL
 ```
 Root disk is the ~233G nvme. Backup disk is the ~931G one. Confirm before typing.
 
-## 2. Unlock the backup disk (keyfile is on it, passphrase in .luks-pass.tmp)
+## 2. Unlock the backup disk
+The keyfile is on the disk itself, so use the passphrase:
 ```
-cryptsetup open /dev/<BACKUP> ovara-backup      # passphrase from .luks-pass.tmp
+cryptsetup open /dev/<BACKUP> ovara-backup      # passphrase in runbook/luks-passphrase.txt
 mount /dev/mapper/ovara-backup /mnt
 ```
-If the keyfile is easier: `cryptsetup open --key-file /path/to/backup.key /dev/<BACKUP> ovara-backup`
+If you have the repo or the stick instead:
+`cryptsetup open --key-file /path/to/backup.key /dev/<BACKUP> ovara-backup`
 
 ## 3. Shrink the filesystem by 2 GiB
 ```
@@ -103,15 +101,14 @@ sudo scripts/setup-security-key.sh /dev/<STICK>
 ```
 Then re-add the keyfile to the backup disk and re-run a backup.
 
-## 11. Copy this runbook and the keyfile onto the backup disk
-Before rebooting, so they survive:
-```
-cp docs/ENCRYPT-ROOT.md /mnt/
-cp secrets/backup.key /mnt/keys/backup.key
-```
+## 11. Recovery artifacts already on the disk
+`runbook/` on the backup disk holds this runbook, `backup.key` and
+`luks-passphrase.txt`. Nothing to copy — they are already there.
 
 ## Rollback
-Image is at root-image/root.img.zst on the backup disk:
+Image is at root-image/root.img.zst on the backup disk. Verify before writing:
 ```
+cd /mnt/root-image
+sha256sum -c root.img.zst.sha256
 zstd -dc root.img.zst | dd of=/dev/<ROOTPART> bs=8M status=progress
 ```
