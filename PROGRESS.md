@@ -206,3 +206,11 @@ The host supervisor was restarting `harvest.py` every 2 minutes while the catalo
 The APK was also stale (01:01 build against 13:07 web assets). Rebuilt at versionCode 2 / 1.1.0 and verified the served bytes hash-match the build.
 
 Deployed as `release-20261216-liveprobe`. Suite 127/127.
+
+## Settling card invoices straight to our own wallet
+
+NOWPayments invoices were relying on a dashboard setting for the payout wallet. If that was left on the default, funds would sit in a NOWPayments balance and the rail would be custodial in practice, which is the exact thing it was chosen to avoid.
+
+The invoice payload now carries `payout_address` and `payout_currency` on every order, so each payment settles to our own address directly. `valid_btc_address` accepts mainnet bech32 or base58 only, and `nowpayments_configured()` requires it — the Card button stays hidden until a valid address is set, because a rail that pays into their balance is not the rail we want.
+
+Deployed as `release-20261216-payout` with the address already in the VPS env. Suite 131/131.
