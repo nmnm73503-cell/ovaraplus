@@ -36,8 +36,11 @@ Root disk is the ~233G nvme. Backup disk is the ~931G one. Confirm before typing
 The keyfile is on the disk itself, so use the passphrase:
 ```
 cryptsetup open /dev/<BACKUP> ovara-backup      # passphrase in runbook/luks-passphrase.txt
-mount /dev/mapper/ovara-backup /mnt
+mkdir -p /mnt/backup
+mount /dev/mapper/ovara-backup /mnt/backup
 ```
+Mount it at `/mnt/backup`, NOT `/mnt` — step 6 mounts the encrypted root at
+`/mnt` and would shadow it.
 If you have the repo or the stick instead:
 `cryptsetup open --key-file /path/to/backup.key /dev/<BACKUP> ovara-backup`
 
@@ -70,6 +73,14 @@ Use the SAME passphrase. Slot 0 (pbkdf2) is for GRUB, slot 1 (argon2id) for boot
 cryptsetup open /dev/<ROOTPART> cryptroot
 mount /dev/mapper/cryptroot /mnt
 mount /dev/<EFIPART> /mnt/boot/efi
+```
+Reclaim the space we over-shrank in step 3 (2 GiB freed, 64 MiB used):
+```
+e2fsck -f /dev/mapper/cryptroot
+resize2fs /dev/mapper/cryptroot
+```
+Now the boot config:
+```
 ROOTUUID=$(blkid -s UUID -o value /dev/<ROOTPART>)
 echo "cryptroot UUID=$ROOTUUID none luks,discard" > /mnt/etc/crypttab
 sed -i "s|^UUID=.*[[:space:]]/[[:space:]]|/dev/mapper/cryptroot / |" /mnt/etc/fstab
@@ -84,6 +95,18 @@ chroot /mnt update-initramfs -u -k all
 chroot /mnt update-grub
 chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu
 ```
+
+### 7a. Avoid a second passphrase prompt at boot
+Without this, GRUB asks for the passphrase and then initramfs asks again.
+```
+mkdir -p /mnt/etc/luks-keys
+cp /mnt/backup/runbook/backup.key /mnt/etc/luks-keys/cryptroot.key
+chmod 400 /mnt/etc/luks-keys/cryptroot.key
+sed -i 's|^cryptroot .*|cryptroot UUID='"$ROOTUUID"' /etc/luks-keys/cryptroot.key luks,discard|' /mnt/etc/crypttab
+chroot /mnt update-initramfs -u -k all
+```
+The keyfile is already on the disk, so this costs nothing. Keep the passphrase
+as the fallback — it still opens slot 0 and slot 1.
 
 ## 8. Swap
 The 4 GB /swapfile now sits on encrypted root, so it is covered. Nothing to do.
@@ -102,13 +125,13 @@ sudo scripts/setup-security-key.sh /dev/<STICK>
 Then re-add the keyfile to the backup disk and re-run a backup.
 
 ## 11. Recovery artifacts already on the disk
-`runbook/` on the backup disk holds this runbook, `backup.key` and
-`luks-passphrase.txt`. Nothing to copy — they are already there.
+`runbook/` on the backup disk (mounted at `/mnt/backup`) holds this runbook,
+`backup.key` and `luks-passphrase.txt`. Nothing to copy — they are already there.
 
 ## Rollback
-Image is at root-image/root.img.zst on the backup disk. Verify before writing:
+Image is at `root-image/root.img.zst` on the backup disk. Verify before writing:
 ```
-cd /mnt/root-image
+cd /mnt/backup/root-image
 sha256sum -c root.img.zst.sha256
 zstd -dc root.img.zst | dd of=/dev/<ROOTPART> bs=8M status=progress
 ```
