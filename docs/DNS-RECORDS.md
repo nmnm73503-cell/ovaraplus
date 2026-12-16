@@ -7,8 +7,8 @@ Current state (verified 2026-12-16):
 | MX | `mx1.privateemail.com` / `mx2.privateemail.com` (10) | Private Email |
 | TXT `@` | `v=spf1 include:spf.privateemail.com ~all` | Private Email |
 | TXT `privateemail._domainkey` | Private Email's DKIM key | Private Email |
-| TXT `mail._domainkey` | **missing** | ours, optional |
-| TXT `_dmarc` | **missing** | ours, must be added |
+| TXT `mail._domainkey` | published 2026-12-16 | ours, Postfix fallback |
+| TXT `_dmarc` | published 2026-12-16 | ours |
 
 Mail is hosted at Private Email (`support@ovaraplus.com`) and the app now sends
 **from that same mailbox** over `mail.privateemail.com:465`. Google is out of the
@@ -29,8 +29,9 @@ Private Email signs outbound mail with its own `privateemail` selector, which is
 already published. Nothing to add for the normal path.
 
 The `mail._domainkey` record below is **only** needed if you relay through our own
-Postfix on the VPS (`scripts/switch-mail-relay.sh local`). It is harmless to
-publish now and keeps that fallback usable.
+Postfix on the VPS (`scripts/switch-mail-relay.sh local`). It is published and
+verified against the private key, so that fallback stays usable. Postfix itself
+now relays through Private Email, so even the fallback no longer touches Google.
 
 | Type | Host | Value | TTL |
 |------|------|-------|-----|
@@ -49,6 +50,7 @@ Namecheap sometimes splits long TXT values. If the panel refuses it, use the
 |------|------|-------|-----|
 | TXT | `_dmarc` | `v=DMARC1; p=none; rua=mailto:support@ovaraplus.com; adkim=r; aspf=r` | Automatic |
 
+Published 2026-12-16 and verified resolving on the authoritative nameservers.
 Start at `p=none` so nothing is rejected while we tune. Move to `p=quarantine`
 after a week of clean reports.
 
@@ -64,6 +66,9 @@ dig +short TXT ovaraplus.com
 
 Then send a test registration and confirm the delivered message shows
 `dkim=pass` and `spf=pass`.
+
+Verified 2026-12-16: `dkim=pass header.s=privateemail`, `spf=pass`, both aligned
+to `ovaraplus.com`, `From: support@ovaraplus.com`. DMARC therefore passes.
 
 ## Why sending from the mailbox matters
 

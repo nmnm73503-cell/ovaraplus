@@ -136,8 +136,9 @@ the no-reply sender.
 Outbound mail sends straight from the hosted mailbox, so `From` stays on our own
 domain and is SPF-aligned and DKIM-signed by the provider. `scripts/switch-mail-relay.sh`
 switches between `privateemail` (preferred, no Google), `local` (VPS Postfix
-relay, also no Google), and `gmail` (direct, fallback). See `docs/DNS-RECORDS.md`
-for the DMARC record and the optional relay DKIM key.
+relay, which itself relays through Private Email, so also no Google), and `gmail`
+(direct, fallback). See `docs/DNS-RECORDS.md` for the published DMARC record and
+the relay DKIM key.
 
 ## NardoPay setup
 

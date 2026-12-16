@@ -135,13 +135,13 @@ Changes:
 
 ## 6. Layer 5 — Email and OTP de-linking
 
-**Current state (2026-12-16):** the mailbox is `support@ovaraplus.com` on Namecheap Private Email, MX and SPF already moved there, and the app's SMTP defaults now point at `mail.privateemail.com:465` (SSL). The live env still relays through the local Postfix→Gmail smarthost, so `From` is still rewritten to `ovaraplus@gmail.com` until the mailbox password is supplied and `scripts/switch-mail-relay.sh privateemail '<password>'` is run. Google is out of the DNS path (VPS resolvers are Cloudflare/Quad9). The address is also the public contact (`OVARA_SUPPORT_EMAIL`), shown in the footer and set as `Reply-To`, and the BTCPay admin account was moved onto it and marked confirmed. DMARC is still unpublished — see `docs/DNS-RECORDS.md`.
+**Current state (2026-12-16):** the mailbox is `support@ovaraplus.com` on Namecheap Private Email, MX and SPF moved there, and the app sends **from that mailbox** over `mail.privateemail.com:465` (SSL) using a Private Email app password. Google is out of the mail path entirely: delivered mail shows `From: support@ovaraplus.com`, `Return-Path: <support@ovaraplus.com>`, `dkim=pass header.s=privateemail` and `spf=pass`, so DMARC passes. The local Postfix fallback was also repointed at Private Email, so even `switch-mail-relay.sh local` no longer touches Google. Google is out of the DNS path too (VPS resolvers are Cloudflare/Quad9). The address is the public contact (`OVARA_SUPPORT_EMAIL`), shown in the footer and set as `Reply-To`, and the BTCPay admin account was moved onto it and marked confirmed. DMARC and the fallback DKIM record are published — see `docs/DNS-RECORDS.md`. The Gmail account survives only as a recovery address for the Namecheap login.
 
 Options, ranked:
 
 1. **Send from the Private Email mailbox** — already provisioned, no Google anywhere in the path. **This is the target state.**
 2. **Self-hosted MTA** (Mailcow) on the VPS. Full control, but IP reputation and deliverability are painful.
-3. **Keep the Gmail relay** as a documented fallback only.
+3. **Keep the Gmail relay** as a documented fallback only — currently unused; the `local` fallback now relays through Private Email.
 
 Regardless of choice:
 

@@ -2453,6 +2453,12 @@ IMDB_IDENTIFIED_VOD_SQL = """
             SELECT 1 FROM json_each(content.servers_json) AS media_server
             WHERE COALESCE(json_extract(media_server.value, '$.ref'), '') GLOB 'tt[0-9]*'
         ))
+    -- Archive.org and MovieBox imports carry no IMDb id, so they can never satisfy the
+    -- branches above. A poster plus a real year is enough to render a usable card.
+    OR (content_type = 'movie' AND id GLOB 'vod-archive-*'
+        AND release_year >= 1900 AND COALESCE(poster_url, '') != '')
+    OR (content_type = 'movie' AND id GLOB 'media-*'
+        AND COALESCE(poster_url, '') != '')
 )
 """
 

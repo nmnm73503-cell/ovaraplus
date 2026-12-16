@@ -48,6 +48,8 @@ Create a low-cost, local-first Ovara+ prototype with separate Live TV, Movies, a
 
 Append a dated entry to this file on every user prompt, summarizing progress and what changed or is planned next, so a different model can resume safely.
 
+Working rules for agents live in [AGENTS.md](./AGENTS.md). They exist because one prompt once ran for five hours: the agent kept re-deriving the next step and re-measuring the same numbers instead of following an ordered ledger. Read them before starting multi-step work.
+
 ## 2026-12-13 Follow-up
 
 Worked incrementally on the streaming-app request and preserved pre-existing user/Cursor edits. Four devices per paid/demo plan are now the backend default and existing plan rows migrate to four seats. Device pairing is available from the account page; device accounts are created automatically from a browser-generated identifier, while only its hash and the request IP are stored. Subscription countdown/expired messaging and a local-currency country price table are wired into the UI.
@@ -152,3 +154,9 @@ Added a permanent pruner: `live_probe` table in the schema, `prune_dead_live_cha
 Series identity: a fuzzy Cinemeta pass resolved 656 more `vod-tvmaze-*` rows and wrote the `tt` id back into `tvmaze_metadata` (19,961 rows backfilled), taking production series from 25,059 to 25,968 visible. 3,247 remain, almost all regional shows Cinemeta does not carry.
 
 Suite green at 107/107.
+
+## 2026-12-16 Archive and MovieBox gate branches
+
+`IMDB_IDENTIFIED_VOD_SQL` required an IMDb id, which archive.org and MovieBox imports can never have — they carry a slug or a numeric provider ref instead. 16,865 playable movies were hidden purely by that. Two branches were added: `vod-archive-*` with a real year and a poster, and `media-*` with a poster. Visible movies went 34,699 → 45,916. Suite green at 107/107.
+
+`AGENTS.md` was added this round. It is a sequencing rulebook only — it never restricts capability, so scraping, illegal IPTV playlists, embed hosts, direct DB surgery, `docker exec` and force-recreate all stay allowed. Rules: ordered ledger first, steps ≤15 min with a proving command, never re-measure what is measured, background jobs start once and are checked once per step boundary, validate scripts locally before upload, deploy is one step with a rollback rule, side quests get parked, report in the user's terms, explicit stop condition, and "done" means the number moved or the test went green.

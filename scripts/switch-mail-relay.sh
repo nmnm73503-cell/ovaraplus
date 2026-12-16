@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Switch the app's outbound mail between the hosted support mailbox, the local
 # Postfix relay, and direct Gmail. Only the Gmail mode leaks a Google address in
-# the From header, so it is the fallback rather than the default.
+# the From header, so it is the fallback rather than the default. The local
+# Postfix relay itself now relays through Private Email, so `local` is also
+# Google-free.
 #
 #   scripts/switch-mail-relay.sh privateemail [password]  # from support@ (preferred)
 #   scripts/switch-mail-relay.sh local                    # via Postfix, no Google
