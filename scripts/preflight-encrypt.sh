@@ -7,8 +7,12 @@ KEYFILE="$REPO_DIR/secrets/backup.key"
 PART="$(lsblk -lno NAME,LABEL,TYPE | awk '$2=="ovara-backup" && $3=="part"{print "/dev/"$1; exit}')"
 [[ -n "$PART" ]] || { echo "backup disk not found"; exit 1; }
 mkdir -p /mnt/ovara-backup
-cryptsetup open --key-file "$KEYFILE" "$PART" ovara-backup
-mount /dev/mapper/ovara-backup /mnt/ovara-backup
+if [[ -e /dev/mapper/ovara-backup ]]; then
+  echo "volume already open"
+else
+  cryptsetup open --key-file "$KEYFILE" "$PART" ovara-backup
+fi
+mountpoint -q /mnt/ovara-backup || mount /dev/mapper/ovara-backup /mnt/ovara-backup
 trap 'sync; umount /mnt/ovara-backup; cryptsetup close ovara-backup' EXIT
 
 fail=0

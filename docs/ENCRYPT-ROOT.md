@@ -36,11 +36,11 @@ Root disk is the ~233G nvme. Backup disk is the ~931G one. Confirm before typing
 The keyfile is on the disk itself, so use the passphrase:
 ```
 cryptsetup open /dev/<BACKUP> ovara-backup      # passphrase in runbook/luks-passphrase.txt
-mkdir -p /mnt/backup
-mount /dev/mapper/ovara-backup /mnt/backup
+mkdir -p /backup
+mount /dev/mapper/ovara-backup /backup
 ```
-Mount it at `/mnt/backup`, NOT `/mnt` — step 6 mounts the encrypted root at
-`/mnt` and would shadow it.
+Mount it at `/backup`, NOT anywhere under `/mnt` — step 6 mounts the encrypted
+root at `/mnt`, which shadows every subdirectory of `/mnt`.
 If you have the repo or the stick instead:
 `cryptsetup open --key-file /path/to/backup.key /dev/<BACKUP> ovara-backup`
 
@@ -100,9 +100,9 @@ chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloa
 Without this, GRUB asks for the passphrase and then initramfs asks again.
 The keyfile must be ENROLLED as a keyslot first, or crypttab cannot use it:
 ```
-cryptsetup luksAddKey /dev/<ROOTPART> /mnt/backup/runbook/backup.key
+cryptsetup luksAddKey /dev/<ROOTPART> /backup/runbook/backup.key
 mkdir -p /mnt/etc/luks-keys
-cp /mnt/backup/runbook/backup.key /mnt/etc/luks-keys/cryptroot.key
+cp /backup/runbook/backup.key /mnt/etc/luks-keys/cryptroot.key
 chmod 400 /mnt/etc/luks-keys/cryptroot.key
 sed -i 's|^cryptroot .*|cryptroot UUID='"$ROOTUUID"' /etc/luks-keys/cryptroot.key luks,discard|' /mnt/etc/crypttab
 chroot /mnt update-initramfs -u -k all
@@ -115,7 +115,7 @@ The 4 GB /swapfile now sits on encrypted root, so it is covered. Nothing to do.
 
 ## 9. Reboot
 ```
-umount -R /mnt; cryptsetup close cryptroot; reboot
+umount -R /mnt; umount /backup; cryptsetup close cryptroot; reboot
 ```
 GRUB will ask for the passphrase. If it does not, boot the USB again and redo step 7.
 
@@ -145,13 +145,13 @@ sudo scripts/setup-security-key.sh /dev/<STICK>
 Then re-add the keyfile to the backup disk and re-run a backup.
 
 ## 11. Recovery artifacts already on the disk
-`runbook/` on the backup disk (mounted at `/mnt/backup`) holds this runbook,
+`runbook/` on the backup disk (mounted at `/backup`) holds this runbook,
 `backup.key` and `luks-passphrase.txt`. Nothing to copy — they are already there.
 
 ## Rollback
 Image is at `root-image/root.img.zst` on the backup disk. Verify before writing:
 ```
-cd /mnt/backup/root-image
+cd /backup/root-image
 sha256sum -c root.img.zst.sha256
 zstd -dc root.img.zst | dd of=/dev/<ROOTPART> bs=8M status=progress
 ```
