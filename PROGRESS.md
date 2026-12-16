@@ -162,3 +162,11 @@ Suite green at 107/107.
 `AGENTS.md` was added this round. It is a sequencing rulebook only — it never restricts capability, so scraping, illegal IPTV playlists, embed hosts, direct DB surgery, `docker exec` and force-recreate all stay allowed. Rules: ordered ledger first, steps ≤15 min with a proving command, never re-measure what is measured, background jobs start once and are checked once per step boundary, validate scripts locally before upload, deploy is one step with a rollback rule, side quests get parked, report in the user's terms, explicit stop condition, and "done" means the number moved or the test went green.
 
 The pruner only disabled, so channels that recovered on the second probe stayed dark. It now returns `(pruned, restored)` and re-enables rows whose latest probe is `ok`. The admin endpoint reports both counts and the audit line records both. `tests/test_live_prune.py` grew to 4 tests. Suite green at 108/108.
+
+## 2026-12-16 Supervisor fix and studio re-verification
+
+The host supervisor `/tmp/sup.sh` was silently useless: its liveness check grepped for the job name, which also matched its own `sh -c` command line, so it always concluded the job was running and never restarted anything. After the `release-20261216-gate` deploy killed the re-probe, nothing brought it back. Rewritten to pass the needle through `docker exec -e NEEDLE` and match `argv[0].endswith("python3")` plus `a.endswith(needle)`, so the supervisor's own command line can no longer satisfy the check. Verified it restarted both the re-probe and the harvest.
+
+The Studio panel was reported missing because the selector used for the check (`.studio-panel, #studio, .admin-studio, [data-panel="studio"]`) does not exist. The real markup is `#view-admin` > `.studio-hero` + `.catalog-metrics` + `.studio-grid` > `.studio-card`. Re-verified at 1440×900: two cards, two-column grid (`429px 277px`), no horizontal overflow, metrics and admin tabs present.
+
+Production after the restore pass: 51,657 movies / 26,666 series visible, 9,869 live TV, 63,829 radio. Harvest still running.
