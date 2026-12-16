@@ -2145,7 +2145,8 @@ function renderPlayer(item, index) {
     frame.allow = "autoplay; fullscreen; picture-in-picture";
     frame.allowFullscreen = true;
     frame.referrerPolicy = "no-referrer";
-    frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-presentation");
+    // No sandbox attribute: vidsrc.sh redirects sandboxed frames to a 403
+    // sandbox.php page, and the attribute also breaks its ad-free player.
     screen.append(frame);
     setPlayerFormat("EMBED");
     return;

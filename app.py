@@ -44,6 +44,7 @@ import pricing
 import playback_sessions
 import i18n as ui_i18n
 import famous_search
+import vidsrc_sh
 import radio_browser
 import playlist_refresh
 
@@ -4609,6 +4610,30 @@ def media_segment_path(token, target):
     return "/api/media/" + token + "/segment/" + encoded + extension
 
 
+def strip_jpeg_prepended_bytes(target, body):
+    """Strip the provider's cover-photo prefix from disguised TS segments.
+
+    vidsrc.sh pool segments are served as image/jpeg with a photo prepended to
+    the real MPEG-TS bytes. The photo length is encoded in the trailing hex of
+    the segment filename: photoBytes = int(hex, 16) - int(code[:7], 16).
+    """
+    if b"\x47" not in body[:4096]:
+        return body
+    match = re.search(r"/staticp/([0-9a-f]{32})/[0-9a-z]+/[0-9a-z]+-([0-9a-f]+)\.", str(target))
+    if not match:
+        return body
+    code, hex_length = match.group(1), match.group(2)
+    try:
+        photo_bytes = int(hex_length, 16) - int(code[:7], 16)
+    except ValueError:
+        return body
+    if photo_bytes <= 0 or photo_bytes >= len(body):
+        return body
+    if body[photo_bytes:photo_bytes + 1] != b"\x47":
+        return body
+    return body[photo_bytes:]
+
+
 def preflight_drama_servers(servers):
     usable = []
     for server in servers:
@@ -5872,6 +5897,16 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 episode_servers = saved_servers
                 provider_servers = saved_servers
             servers = resolve_saved_playback_servers(episode_servers)
+            if not servers and row["content_type"] in ("movie", "series"):
+                # vidsrc.sh resolves to a clean direct HLS playlist (no ads, no
+                # sandbox), so prefer it over handing the client an embed frame.
+                imdb_match = re.search(r"tt\d{5,}", row["servers_json"] or "")
+                if imdb_match:
+                    direct = vidsrc_sh.vidsrc_server(
+                        imdb_match.group(0), row["content_type"], play_se, play_ep
+                    )
+                    if direct:
+                        servers = [direct]
             if servers:
                 return self.send_json(200, {"servers": renumber_playback_servers(servers)})
             if content_is_live_stream(content_id, row["content_type"]):
@@ -6966,6 +7001,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             headers, body = self.fetch_media(source, target)
         except ValueError as error:
             return self.send_json(502, {"error": str(error)})
+        body = strip_jpeg_prepended_bytes(target, body)
         content_type = headers.get("Content-Type") or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", content_type)

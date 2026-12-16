@@ -4,12 +4,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ffmpeg openssl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# wasmtime runs the vidsrc.sh WASM decryptor for direct (ad-free) streams.
+RUN pip install --no-cache-dir wasmtime
+
 WORKDIR /app
 
 COPY app.py \
     providors.py recommendations.py radio_browser.py \
     catalog_sources.py catalog_metadata.py country_data.py m3u_radio.py \
-    vod_bulk.py vod_catalog.py omdb_browse.py pricing.py playback_sessions.py playlist_refresh.py i18n.py famous_search.py \
+    vod_bulk.py vod_catalog.py omdb_browse.py pricing.py playback_sessions.py playlist_refresh.py i18n.py famous_search.py vidsrc_sh.py \
     app.js index.html styles.css config.js ./
 COPY catalog ./catalog
 COPY assets ./assets
