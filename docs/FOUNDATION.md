@@ -150,6 +150,16 @@ Regardless of choice:
 - **TOTP for admin login.** Email OTP is a weak second factor; do not rely on it for admin.
 - Never send from the same address that receives provider notices.
 
+**Current state (2026-12-16):** mail is hosted at Namecheap Private Email on
+`support@ovaraplus.com`, and the app sends through a local Postfix relay that
+DKIM-signs and forwards to Gmail. `support@ovaraplus.com` is the public contact
+(`OVARA_SUPPORT_EMAIL`), shown in the footer and set as `Reply-To`. Gmail still
+rewrites `From` to the Gmail account, so the Gmail address is visible there
+until a verified Gmail "Send mail as" alias exists. The Private Email mailbox
+password is not yet known, so the `privateemail` relay mode is unused. SPF now
+authorises Private Email only and must be extended with `include:_spf.google.com`
+— see `docs/DNS-RECORDS.md`.
+
 ---
 
 ## 7. Layer 6 — Payments

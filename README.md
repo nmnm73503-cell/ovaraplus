@@ -126,6 +126,21 @@ Crypto-only, no custodian, no KYC. The rail is inert until configured: with `OVA
 
 `OVARA_PAYMENT_RAILS` controls which buttons appear (`btcpay,nardopay` by default). Remove a rail to hide it without touching code. Access is granted only by a webhook whose `BTCPay-Sig` HMAC-SHA256 matches the raw body and whose invoice maps to a stored order; duplicates are idempotent and browser redirects never grant access.
 
+## Support address and mail
+
+`OVARA_SUPPORT_EMAIL` (default `support@ovaraplus.com`) is the public contact. It is
+returned by `/api/bootstrap`, rendered in the footer, and set as `Reply-To` on
+verification and password-reset mail so replies reach a real mailbox instead of
+the no-reply sender.
+
+Outbound mail goes through the VPS Postfix relay, which signs with DKIM and
+forwards to Gmail. Gmail rewrites `From` to the authenticated account, so the
+Gmail address still appears there; the relay keeps `Return-Path` and `Reply-To`
+on our domain. `scripts/switch-mail-relay.sh` switches between `local` (relay),
+`gmail` (direct), and `privateemail` (from the hosted mailbox, needs
+`OVARA_SUPPORT_PASSWORD`). See `docs/DNS-RECORDS.md` for the SPF, DKIM, and DMARC
+records the relay depends on.
+
 ## NardoPay setup
 
 1. In [NardoPay API Keys](https://nardopay.com/docs/authentication), create an API key under **Dashboard → Developer Tools → API Keys**.

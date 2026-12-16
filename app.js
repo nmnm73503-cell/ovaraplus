@@ -462,6 +462,11 @@ function closeModal(backdrop) {
 async function loadBootstrap() {
   state.bootstrap = await request("/api/bootstrap");
   state.localCountry = state.bootstrap?.local_country || "";
+  const supportLink = document.getElementById("support-link");
+  if (supportLink && state.bootstrap?.support_email) {
+    supportLink.href = `mailto:${state.bootstrap.support_email}`;
+    supportLink.textContent = state.bootstrap.support_email;
+  }
   try {
     state.countryUserPicked = sessionStorage.getItem("ovara-country-picked") === "1";
   } catch {

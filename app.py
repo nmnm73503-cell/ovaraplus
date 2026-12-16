@@ -104,6 +104,9 @@ SMTP_PORT = int(os.environ.get("OVARA_SMTP_PORT", "587") or 587)
 SMTP_SECURITY = os.environ.get("OVARA_SMTP_SECURITY", "starttls").strip().lower()
 SMTP_FROM = os.environ.get("OVARA_SMTP_FROM", "").strip()
 PUBLIC_URL = os.environ.get("OVARA_PUBLIC_URL", "").strip().rstrip("/")
+# Public support address. Shown to users and used as Reply-To so replies reach
+# a real mailbox instead of the no-reply sender.
+SUPPORT_EMAIL = os.environ.get("OVARA_SUPPORT_EMAIL", "support@ovaraplus.com").strip()
 
 # Self-hosted BTCPay Server. Crypto-only rail: no custodian, no KYC.
 BTCPAY_URL = os.environ.get("OVARA_BTCPAY_URL", "").strip().rstrip("/")
@@ -4316,10 +4319,13 @@ def send_verification_code(email, code):
     message = EmailMessage()
     message["From"] = smtp_sender()
     message["To"] = email
+    if SUPPORT_EMAIL:
+        message["Reply-To"] = SUPPORT_EMAIL
     message["Subject"] = "Verify your Ovara+ email"
     message.set_content(
         f"Your Ovara+ verification code is {code}. It expires in 10 minutes.\n\n"
-        "If you did not request this, ignore this message. Do not share the code."
+        "If you did not request this, ignore this message. Do not share the code.\n\n"
+        f"Need help? Reply to this message or write to {SUPPORT_EMAIL}."
     )
     send_mail(message)
 
@@ -4435,11 +4441,14 @@ def send_password_reset(email, token):
     message = EmailMessage()
     message["From"] = smtp_sender()
     message["To"] = email
+    if SUPPORT_EMAIL:
+        message["Reply-To"] = SUPPORT_EMAIL
     message["Subject"] = "Reset your Ovara+ password"
     message.set_content(
         "A password reset was requested for your Ovara+ account.\n\n"
         f"Open this link within 30 minutes:\n{PUBLIC_URL}/#reset={token}\n\n"
-        "If you did not request this, you can ignore this message."
+        "If you did not request this, you can ignore this message.\n\n"
+        f"Need help? Reply to this message or write to {SUPPORT_EMAIL}."
     )
     send_mail(message)
 
@@ -5195,6 +5204,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "deploy_sync": deploy_sync,
                 "catalog_sources": catalog_sources.catalog_source_summary(),
                 "local_country": local_country,
+                "support_email": SUPPORT_EMAIL,
             })
         if path.startswith("/api/content/") and path.endswith("/play"):
             user = self.require_user()
@@ -5661,7 +5671,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "Invalid request body."})
         if path == "/api/auth/password-reset/request":
             if not reset_email_configured():
-                return self.send_json(503, {"error": "Password reset email is not configured. Please contact support."})
+                return self.send_json(503, {"error": f"Password reset email is not configured. Please contact {SUPPORT_EMAIL}."})
             email = data.get("email")
             if not isinstance(email, str) or len(email) > 254:
                 return self.send_json(400, {"error": "Enter a valid email address."})
@@ -5675,7 +5685,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True})
         if path == "/api/auth/register":
             if not reset_email_configured():
-                return self.send_json(503, {"error": "Email verification is not configured. Please contact support."})
+                return self.send_json(503, {"error": f"Email verification is not configured. Please contact {SUPPORT_EMAIL}."})
             try:
                 begin_registration(data.get("email"), data.get("password"), data.get("referral_code", ""))
             except ValueError as error:
