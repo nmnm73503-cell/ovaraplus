@@ -5,7 +5,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # wasmtime runs the vidsrc.sh WASM decryptor for direct (ad-free) streams.
-RUN pip install --no-cache-dir wasmtime==29.0.1
+RUN pip install --no-cache-dir wasmtime==51.0.0
 
 WORKDIR /app
 
