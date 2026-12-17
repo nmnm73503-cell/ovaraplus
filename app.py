@@ -7340,11 +7340,7 @@ if __name__ == "__main__":
     start_vod_bulk_sync_background()
     start_vod_catalog_sync_background()
     threading.Thread(target=_warm_omdb_shelves, name="omdb-warm", daemon=True).start()
-    threading.Thread(
-        target=_warm_vod_recommendation_shelves,
-        name="vod-recommendations-warm",
-        daemon=True,
-    ).start()
+    _warm_vod_recommendation_shelves()
     _refresh_catalog_counts_async()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
     port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))

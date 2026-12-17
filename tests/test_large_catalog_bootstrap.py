@@ -174,6 +174,13 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
                 self.assertTrue(any(index_name in detail for detail in details), details)
                 self.assertFalse(any("USE TEMP B-TREE FOR ORDER BY" in detail for detail in details), details)
 
+    def test_startup_warms_default_movie_and_series_recommendations(self):
+        app._warm_vod_recommendation_shelves()
+        for kind in ("movie", "series"):
+            key = (str(app.DATABASE), kind, 12, 1, "")
+            self.assertIn(key, app._VOD_RECOMMENDATION_CACHE)
+            self.assertEqual(app._VOD_RECOMMENDATION_CACHE[key]["payload"]["source"], "catalog")
+
     def test_verified_genres_appear_on_home_shelves_and_first_in_grid(self):
         with closing(app.connect_db()) as db, db:
             for n in range(5):
