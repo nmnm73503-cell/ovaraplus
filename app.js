@@ -13,11 +13,15 @@ const state = {
   catalogPageSlots: 0,
   catalogLoading: false,
   catalogRenderGeneration: 0,
+  catalogAppendGeneration: 0,
+  catalogAppendInFlight: false,
   catalogPage: 0,
   shelfShift: 1,
   expandedGenre: "",
   facets: { countries: [], categories: [] },
+  facetsByView: {},
   recommendations: [],
+  recommendationRenderGeneration: 0,
   countryUserPicked: false,
   localCountry: "",
   expiryNotified: false,
@@ -682,10 +686,10 @@ function usesPaginatedCatalog() {
     || (counts.movie + counts.series) > 500;
 }
 
-function catalogViewParam() {
-  if (state.view === "movies") return "movie";
-  if (state.view === "series") return "series";
-  if (state.view === "radio") return "radio";
+function catalogViewParam(view = state.view) {
+  if (view === "movies") return "movie";
+  if (view === "series") return "series";
+  if (view === "radio") return "radio";
   return "live";
 }
 
@@ -748,15 +752,18 @@ async function fetchCatalogPage(offset = 0, limit = CATALOG_PAGE_SIZE) {
   return request(`/api/catalog?${catalogQueryParams(offset, limit)}`);
 }
 
-async function loadMoreCatalogFromServer() {
-  if (state.catalogLoading) return;
+async function loadMoreCatalogFromServer(renderId) {
+  if (state.catalogLoading) return false;
+  const renderView = state.view;
   state.catalogLoading = true;
   try {
-    const data = await fetchCatalogPage(state.visibleItems.length, CATALOG_PAGE_SIZE);
+    const data = await request(`/api/catalog?${catalogQueryParams(state.visibleItems.length, CATALOG_PAGE_SIZE)}`);
+    if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return false;
     state.visibleItems.push(...(data.items || []));
     state.catalogTotal = data.total ?? state.catalogTotal;
+    return true;
   } finally {
-    state.catalogLoading = false;
+    if (renderId === state.catalogRenderGeneration) state.catalogLoading = false;
   }
 }
 
@@ -768,24 +775,32 @@ function renderNavigationCounts() {
   $("#series-count").textContent = counts.series;
 }
 
-async function loadFacets() {
-  if (!["live", "movies", "series", "radio"].includes(state.view)) return;
+async function loadFacets(view = state.view) {
+  if (!["live", "movies", "series", "radio"].includes(view)) return { countries: [], categories: [] };
   try {
-    const data = await request(`/api/catalog/facets?view=${catalogViewParam()}`);
-    state.facets = {
+    const data = await request(`/api/catalog/facets?view=${catalogViewParam(view)}`);
+    return {
       countries: data.countries || [],
       categories: data.categories || [],
     };
   } catch {
-    state.facets = { countries: [], categories: [] };
+    return { countries: [], categories: [] };
   }
 }
 
-async function renderFilters() {
-  const useCountries = state.view === "live" || state.view === "radio";
+async function renderFilters(renderId = state.catalogRenderGeneration, renderView = state.view) {
+  const useCountries = renderView === "live" || renderView === "radio";
   if (usesPaginatedCatalog() && useCountries) {
-    await loadFacets();
+    if (!state.facetsByView) state.facetsByView = {};
+    if (state.facetsByView[renderView]) {
+      state.facets = state.facetsByView[renderView];
+    } else {
+      state.facets = await loadFacets(renderView);
+      if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
+      state.facetsByView[renderView] = state.facets;
+    }
   }
+  if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
   let countries = [];
   if (useCountries) {
     if (usesPaginatedCatalog()) {
@@ -821,7 +836,6 @@ async function renderFilters() {
     state.countryUserPicked = true;
     state.country = button.dataset.country;
     try { sessionStorage.setItem("ovara-country-picked", "1"); } catch { /* ignore */ }
-    renderFilters();
     void renderCatalog();
   }));
 }
@@ -869,6 +883,7 @@ async function loadRecommendations(force = false) {
   const rowsHost = $("#browse-rows");
   const hero = $("#browse-hero");
   if (!block || !rowsHost) return;
+  const requestId = ++state.recommendationRenderGeneration;
   const shelf = state.view === "series" ? "series" : state.view === "movies" ? "movies" : "";
   if (!shelf || viewSearchText() || state.expandedGenre) {
     block.classList.add("hidden");
@@ -880,15 +895,23 @@ async function loadRecommendations(force = false) {
   hero?.classList.add("hidden");
   if (hero) hero.innerHTML = "";
   if (!force && state.recommendationShelf === cacheKey) return;
-  rowsHost.innerHTML = '<p class="recommendations-loading">Loading titles and genres…</p>';
+  state.recommendationShelf = "";
+  rowsHost.innerHTML = '<div class="catalog-loading-indicator" role="status" aria-label="Loading titles and genres"></div>';
   try {
     const params = new URLSearchParams({ limit: "18", page: String(shift) });
     if (state.category) params.set("genre", state.category);
     const data = await request(`/api/recommendations/${shelf}?${params}`);
+    if (requestId !== state.recommendationRenderGeneration
+      || state.view !== shelf
+      || viewSearchText()
+      || state.expandedGenre
+      || `${shelf}:${shift}:${state.category}` !== cacheKey) return;
     state.recommendationShelf = cacheKey;
     paintBrowseShelves(data.rows || [], data.note || "");
   } catch (error) {
-    rowsHost.innerHTML = `<p class="recommendations-empty">${escapeHTML(error.message)}</p>`;
+    if (requestId === state.recommendationRenderGeneration) {
+      rowsHost.innerHTML = `<p class="recommendations-empty">${escapeHTML(error.message)}</p>`;
+    }
   }
 }
 
@@ -1000,56 +1023,73 @@ function renderMyListRows() {
 }
 
 async function renderCatalog() {
+  const renderId = ++state.catalogRenderGeneration;
+  const renderView = state.view;
+  state.catalogAppendGeneration += 1;
+  state.catalogAppendInFlight = false;
+  state.catalogLoading = false;
+  state.visibleItems = [];
+  state.visibleCount = 0;
+  state.catalogTotal = 0;
+  state.catalogPageSlots = 0;
+  $("#catalog-count").textContent = "";
+  $("#catalog-grid").replaceChildren();
+  $("#catalog-grid").classList.add("hidden");
+  $("#catalog-grid").classList.remove("catalog-loading");
+  $("#catalog-pagination").replaceChildren();
+  $("#catalog-sentinel").classList.add("hidden");
+  $("#empty-catalog").classList.add("hidden");
   syncCatalogSearchUi();
   const searching = Boolean(viewSearchText());
+  const rowsOnly = ["movies", "series"].includes(renderView) && !searching && !state.expandedGenre;
+  if (!rowsOnly) {
+    state.recommendationRenderGeneration += 1;
+    $("#recommendations-section")?.classList.add("hidden");
+  }
   if (state.view !== "my-list") $("#mylist-rows")?.classList.add("hidden");
   if (usesPaginatedCatalog() && state.view !== "my-list" && state.view !== "plan" && state.view !== "admin") {
-    const renderId = ++state.catalogRenderGeneration;
     applyCatalogHeaderUi(searching);
     // Movies/series browse is rows-only until the user searches or opens a
     // genre's More grid; then the 5-column infinite-scroll grid takes over.
-    const rowsOnly = ["movies", "series"].includes(state.view) && !searching && !state.expandedGenre;
-    $("#catalog-grid").replaceChildren();
     $("#catalog-grid").classList.toggle("hidden", rowsOnly);
-    $("#catalog-pagination").innerHTML = rowsOnly ? "" : "<span>Loading new releases…</span>";
-    await renderFilters();
     if (rowsOnly) {
-      if (renderId !== state.catalogRenderGeneration) return;
+      state.catalogLoading = false;
       $("#catalog-count").textContent = "";
-      $("#catalog-sentinel").classList.add("hidden");
       $("#empty-catalog").classList.add("hidden");
       void loadRecommendations();
+      void renderFilters(renderId, renderView).catch((error) => {
+        if (renderId === state.catalogRenderGeneration && state.view === renderView) {
+          showToast(`Could not load catalog filters: ${error.message}`);
+        }
+      });
       return;
     }
+    $("#catalog-grid").classList.add("catalog-loading");
+    $("#catalog-grid").innerHTML = '<div class="catalog-loading-indicator" role="status" aria-label="Updating catalog"></div>';
+    $("#empty-catalog").classList.add("hidden");
+    state.catalogLoading = true;
     agentDebugLog("app.js:renderCatalog", "grid loading reset", {
-      view: state.view,
+      view: renderView,
       searching,
       hadItems: state.visibleItems.length,
       renderId,
     }, "U2");
-    $("#catalog-pagination").innerHTML = "<span>Updating catalog…</span>";
-    $("#catalog-grid").classList.add("catalog-loading");
-    state.catalogLoading = true;
     try {
-      const pageOffset = usesPagedBrowse() ? state.catalogPage * CATALOG_PAGE_SIZE : 0;
-      const data = await fetchCatalogPage(pageOffset, CATALOG_PAGE_SIZE);
-      if (renderId !== state.catalogRenderGeneration) {
-        agentDebugLog("app.js:renderCatalog", "stale catalog response ignored", {
-          renderId,
-          current: state.catalogRenderGeneration,
-          view: state.view,
-          q: viewSearchText(),
-        }, "U5");
-        return;
-      }
+      void renderFilters(renderId, renderView).catch((error) => {
+        if (renderId === state.catalogRenderGeneration && state.view === renderView) {
+          showToast(`Could not load catalog filters: ${error.message}`);
+        }
+      });
+      const data = await fetchCatalogPage(usesPagedBrowse() ? state.catalogPage * CATALOG_PAGE_SIZE : 0, CATALOG_PAGE_SIZE);
+      if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
       state.visibleItems = data.items || [];
       state.catalogTotal = data.total ?? state.visibleItems.length;
       state.catalogPageSlots = data.pagination_slots ?? state.catalogTotal;
-      const radioInLive = state.view === "live"
+      const radioInLive = renderView === "live"
         ? state.visibleItems.filter((item) => isRadioItem(item)).map((item) => item.title)
         : [];
       agentDebugLog("app.js:renderCatalog", "catalog fetch", {
-        view: state.view,
+        view: renderView,
         query: viewSearchRaw(),
         queryTrimmed: viewSearchText(),
         total: state.catalogTotal,
@@ -1059,19 +1099,19 @@ async function renderCatalog() {
         firstTitles: state.visibleItems.slice(0, 3).map((i) => i.title),
       }, "B");
     } catch (error) {
-      if (renderId !== state.catalogRenderGeneration) return;
-      agentDebugLog("app.js:renderCatalog", "catalog fetch error", { view: state.view, error: error.message }, "B");
+      if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
+      agentDebugLog("app.js:renderCatalog", "catalog fetch error", { view: renderView, error: error.message }, "B");
       showToast(error.message);
       state.visibleItems = [];
       state.catalogTotal = 0;
       state.catalogPageSlots = 0;
     } finally {
-      $("#catalog-grid").classList.remove("catalog-loading");
       if (renderId === state.catalogRenderGeneration) {
+        $("#catalog-grid").classList.remove("catalog-loading");
         state.catalogLoading = false;
       }
     }
-    if (renderId !== state.catalogRenderGeneration) return;
+    if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
     $("#catalog-count").textContent = state.catalogTotal;
     state.visibleCount = 0;
     $("#catalog-grid").replaceChildren();
@@ -1080,31 +1120,29 @@ async function renderCatalog() {
       else $("#catalog-pagination").replaceChildren();
       $("#catalog-sentinel").classList.add("hidden");
       $("#empty-catalog").classList.remove("hidden");
-      const emptyRadio = state.view === "radio"
+      const emptyRadio = renderView === "radio"
         ? "<strong>No radio stations yet</strong>Use Studio → Sync Radio, or clear search/country filters."
-        : state.view === "series"
+        : renderView === "series"
           ? "<strong>No series found</strong>Try another search or filter, or add a series with a playback source."
-          : state.view === "movies"
+          : renderView === "movies"
             ? "<strong>No movies found</strong>Try another search or filter, or add a movie with a playback source."
             : "<strong>No matching titles</strong>Try another search or filter.";
       $("#empty-catalog").innerHTML = usesPagedBrowse() && !searching && state.catalogPageSlots > 0
         ? "<strong>No newer titles on this page</strong>Older verified titles begin on page 51 or later."
         : emptyRadio;
       $("#catalog-grid").classList.add("hidden");
-      void loadRecommendations();
       return;
     }
     $("#empty-catalog").classList.add("hidden");
     $("#catalog-grid").classList.remove("hidden");
-    appendCatalogPage();
+    void appendCatalogPage();
     agentDebugLog("app.js:renderCatalog", "grid painted", {
-      view: state.view,
+      view: renderView,
       renderId,
       visibleItems: state.visibleItems.length,
       gridHidden: $("#catalog-grid").classList.contains("hidden"),
       childCount: $("#catalog-grid").childElementCount,
     }, "M4");
-    void loadRecommendations();
     return;
   }
 
@@ -1120,7 +1158,6 @@ async function renderCatalog() {
     $("#catalog-grid").replaceChildren();
     let items = allItems.filter((item) => favorites.has(item.id));
     if (usesPaginatedCatalog() && favorites.size) {
-      const renderId = ++state.catalogRenderGeneration;
       try {
         items = [];
         const ids = [...favorites];
@@ -1156,8 +1193,10 @@ async function renderCatalog() {
   $("#catalog-eyebrow").textContent = eyebrow;
   $("#catalog-title").textContent = title;
   $("#catalog-description").textContent = description + localFirstHint();
-  await renderFilters();
+  await renderFilters(renderId, renderView);
+  if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
   await loadRecommendations();
+  if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
   let items = allItems.filter((item) => {
     let sectionMatches = false;
     if (state.view === "live") sectionMatches = isLiveTvItem(item);
@@ -1242,27 +1281,36 @@ function renderPagedCatalogControls(total) {
 }
 
 async function appendCatalogPage() {
-  const paged = usesPagedBrowse();
-  if (!paged
-    && usesPaginatedCatalog()
-    && !state.catalogLoading
-    && state.visibleItems.length > 0
-    && state.visibleCount >= state.visibleItems.length
-    && state.visibleItems.length < state.catalogTotal) {
-    await loadMoreCatalogFromServer();
-  }
-  const grid = $("#catalog-grid");
-  const page = state.visibleItems.slice(state.visibleCount, state.visibleCount + CATALOG_PAGE_SIZE);
-  if (!page.length) {
-    agentDebugLog("app.js:appendCatalogPage", "no page slice", {
-      view: state.view,
-      visibleCount: state.visibleCount,
-      visibleItems: state.visibleItems.length,
-      catalogTotal: state.catalogTotal,
-    }, "M4");
-    return;
-  }
-  grid.insertAdjacentHTML("beforeend", page.map((item) => {
+  const renderId = state.catalogRenderGeneration;
+  const renderView = state.view;
+  if (state.catalogLoading || state.catalogAppendInFlight) return;
+  const appendId = ++state.catalogAppendGeneration;
+  state.catalogAppendInFlight = true;
+  try {
+    const paged = usesPagedBrowse();
+    if (!paged
+      && usesPaginatedCatalog()
+      && ["live", "movies", "series", "radio"].includes(renderView)
+      && state.visibleItems.length > 0
+      && state.visibleCount >= state.visibleItems.length
+      && state.visibleItems.length < state.catalogTotal) {
+      $("#catalog-pagination").innerHTML = `<span>Showing ${state.visibleCount} of ${state.catalogTotal}</span><span class="catalog-loading-indicator compact" role="status" aria-label="Loading more titles"></span>`;
+      const loaded = await loadMoreCatalogFromServer(renderId);
+      if (!loaded) return;
+    }
+    if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
+    const grid = $("#catalog-grid");
+    const page = state.visibleItems.slice(state.visibleCount, state.visibleCount + CATALOG_PAGE_SIZE);
+    if (!page.length) {
+      agentDebugLog("app.js:appendCatalogPage", "no page slice", {
+        view: renderView,
+        visibleCount: state.visibleCount,
+        visibleItems: state.visibleItems.length,
+        catalogTotal: state.catalogTotal,
+      }, "M4");
+      return;
+    }
+    grid.insertAdjacentHTML("beforeend", page.map((item) => {
     if (state.view === "radio" || isRadioItem(item)) return renderRadioCard(item);
     const poster = item.poster_url
       ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`)
@@ -1293,18 +1341,27 @@ async function appendCatalogPage() {
       </button>
       <button type="button" class="card-favorite ${favorites.has(item.id) ? "active" : ""}" data-favorite-id="${escapeHTML(item.id)}" aria-label="${favorites.has(item.id) ? "Remove from" : "Add to"} My List">${favorites.has(item.id) ? "♥" : "♡"}</button>
     </article>`;
-  }).join(""));
-  state.visibleCount += page.length;
-  const totalListed = usesPaginatedCatalog() ? state.catalogTotal : state.visibleItems.length;
-  if (paged) {
-    renderPagedCatalogControls(state.catalogPageSlots);
-  } else {
-    const hasMore = state.visibleCount < state.visibleItems.length
-      || (usesPaginatedCatalog() && state.visibleItems.length < state.catalogTotal);
-    $("#catalog-pagination").innerHTML = `<span>Showing ${state.visibleCount} of ${totalListed}</span>${hasMore ? '<button type="button" class="small-button" id="catalog-load-more">Load 30 more</button>' : ""}`;
-    $("#catalog-sentinel").classList.toggle("hidden", !hasMore);
+    }).join(""));
+    state.visibleCount += page.length;
+    const totalListed = usesPaginatedCatalog() ? state.catalogTotal : state.visibleItems.length;
+    if (paged) {
+      renderPagedCatalogControls(state.catalogPageSlots);
+    } else {
+      const hasMore = state.visibleCount < state.visibleItems.length
+        || (usesPaginatedCatalog() && state.visibleItems.length < state.catalogTotal);
+      $("#catalog-pagination").innerHTML = `<span>Showing ${state.visibleCount} of ${totalListed}</span>`;
+      $("#catalog-sentinel").classList.toggle("hidden", !hasMore);
+    }
+    $$("#catalog-grid img").slice(-page.length).forEach((image) => image.addEventListener("error", () => image.remove(), { once: true }));
+  } catch (error) {
+    if (renderId === state.catalogRenderGeneration && state.view === renderView) {
+      showToast(`Could not load more titles: ${error.message}`);
+      $("#catalog-pagination").textContent = "Could not load more titles.";
+      $("#catalog-sentinel").classList.add("hidden");
+    }
+  } finally {
+    if (appendId === state.catalogAppendGeneration) state.catalogAppendInFlight = false;
   }
-  $$("#catalog-grid img").slice(-page.length).forEach((image) => image.addEventListener("error", () => image.remove(), { once: true }));
 }
 
 function displayTitle(value) {
@@ -2331,6 +2388,13 @@ function navigate(view) {
   if (previousView !== view) {
     if (previousView === "radio" && view !== "radio") stopRadioPlayback();
     state.catalogPage = 0;
+    state.category = "";
+    state.expandedGenre = "";
+    state.catalogLoading = false;
+    state.catalogAppendGeneration += 1;
+    state.catalogAppendInFlight = false;
+    state.recommendationRenderGeneration += 1;
+    $("#recommendations-section")?.classList.add("hidden");
     if (["movies", "series"].includes(previousView) || ["movies", "series"].includes(view)) {
       state.shelfShift = 1;
     }
@@ -2340,7 +2404,9 @@ function navigate(view) {
     state.visibleCount = 0;
     $("#catalog-grid")?.replaceChildren();
     $("#catalog-grid")?.classList.add("hidden");
+    $("#catalog-grid")?.classList.remove("catalog-loading");
     $("#catalog-pagination")?.replaceChildren();
+    $("#catalog-sentinel")?.classList.add("hidden");
     $("#empty-catalog")?.classList.add("hidden");
   }
   const panel = ["live", "movies", "series", "radio", "my-list"].includes(view) ? "home" : view;
@@ -2348,10 +2414,6 @@ function navigate(view) {
   $$(".view").forEach((section) => section.classList.toggle("active", section.id === `view-${panel}`));
   $$(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
   $(".catalog-toolbar")?.classList.toggle("hidden", !catalogView);
-  if (view === "movies" || view === "series") {
-    state.category = state.category || "";
-    state.expandedGenre = "";
-  }
   $("#collection")?.classList.toggle("radio-view", view === "radio");
   $("#radio-stage")?.classList.toggle("hidden", view !== "radio");
   $("#radio-stage")?.setAttribute("aria-hidden", view !== "radio" ? "true" : "false");
@@ -3068,7 +3130,6 @@ function wireEvents() {
     if (event.target.closest("[data-renew-subscription]")) navigate("plan");
   });
   $("#catalog-pagination").addEventListener("click", (event) => {
-    if (event.target.closest("#catalog-load-more")) void appendCatalogPage();
     const pageButton = event.target.closest("[data-catalog-page]");
     if (!pageButton || pageButton.disabled) return;
     state.catalogPage = Math.max(0, Number(pageButton.dataset.catalogPage) || 0);
@@ -3081,6 +3142,13 @@ function wireEvents() {
       if (entries.some((entry) => entry.isIntersecting)) void appendCatalogPage();
     }, { rootMargin: "400px" });
     observer.observe(sentinel);
+  } else {
+    window.addEventListener("scroll", () => {
+      if (sentinel.classList.contains("hidden")) return;
+      if (sentinel.getBoundingClientRect().top <= window.innerHeight + 400) {
+        void appendCatalogPage();
+      }
+    }, { passive: true });
   }
   $$("[data-view]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));
   $("#radio-mini-toggle")?.addEventListener("click", () => {

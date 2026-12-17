@@ -2835,6 +2835,31 @@ def vod_catalog_shelf(kind, limit, page, genre, row_id, title, sort):
     return {"id": row_id, "title": title, "sort": sort, "items": items}
 
 
+def deduplicate_recommendation_rows(rows):
+    """Keep a title in its first shelf only, using id and title/year identity."""
+    seen_ids = set()
+    seen_titles = set()
+    unique_rows = []
+    for row in rows:
+        items = []
+        for item in row.get("items") or []:
+            content_id = str(item.get("id") or item.get("content_id") or "")
+            identity = provider_title_key(
+                item.get("title"),
+                item.get("content_type") or "movie",
+                item.get("release_year") or item.get("year") or "",
+            )
+            if (content_id and content_id in seen_ids) or identity in seen_titles:
+                continue
+            if content_id:
+                seen_ids.add(content_id)
+            seen_titles.add(identity)
+            items.append(item)
+        if items or row.get("note"):
+            unique_rows.append(row | {"items": items})
+    return unique_rows
+
+
 def shelf_item_from_record(record):
     """Card payload straight from provider data, used when the DB is busy."""
     return {
@@ -5535,6 +5560,8 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     if items:
                         rows.append({"id": f"genre-{genre}", "title": genre,
                                      "sort": f"Best {genre} titles", "items": items})
+                rows = deduplicate_recommendation_rows(rows)
+                trending_row = next((row for row in rows if row["id"] == "popular"), trending_row)
                 return self.send_json(200, {"source": "catalog", "items": trending_row["items"], "rows": rows})
             with closing(connect_db()) as db:
                 _total, local_rows = fetch_catalog_page(

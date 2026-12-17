@@ -90,6 +90,19 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in payload["rows"]], ["new", "popular"])
         self.assertTrue(all(not row["items"] and row["note"] for row in payload["rows"]))
 
+    def test_recommendation_shelves_deduplicate_title_year_across_ids(self):
+        rows = app.deduplicate_recommendation_rows([
+            {"id": "new", "items": [
+                {"id": "provider-a", "title": "Shared Film", "content_type": "movie", "year": 2024},
+            ]},
+            {"id": "popular", "items": [
+                {"id": "provider-b", "title": "Shared Film", "content_type": "movie", "year": 2024},
+                {"id": "provider-c", "title": "Shared Film", "content_type": "movie", "year": 2025},
+            ]},
+        ])
+        self.assertEqual([item["id"] for item in rows[0]["items"]], ["provider-a"])
+        self.assertEqual([item["id"] for item in rows[1]["items"]], ["provider-c"])
+
     def test_verified_genres_appear_on_home_shelves_and_first_in_grid(self):
         with closing(app.connect_db()) as db, db:
             for n in range(5):
@@ -100,7 +113,7 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
                        VALUES (?, ?, 'Movies', '', '[{"url":"https://example.test/video.mp4"}]',
                                'movie', '', 1, ?, ?, 'wikidata', 'verified', 0.99)""",
                     (f"verified-{n}", f"Verified {n}", 2020 + n,
-                     '["Drama"]' if n < 4 else '["Comedy"]'),
+                     '["Drama", "Comedy"]' if n == 0 else '["Drama"]' if n < 4 else '["Comedy"]'),
                 )
                 db.execute(
                     """INSERT INTO wikidata_movie_metadata VALUES (?, ?, ?, 'matched', 'Q1', ?,
@@ -135,9 +148,17 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
             _, series, _ = self.get("/api/recommendations/series?limit=4")
         first = next(row for row in movies["rows"] if row["id"] == "genre-Drama")
         self.assertEqual(first["id"], "genre-Drama")
-        self.assertEqual(len(first["items"]), 4)
+        self.assertEqual(len(first["items"]), 3)
         self.assertTrue(all(item["tags"] for item in first["items"]))
-        self.assertEqual(len(next(row for row in next_movies["rows"] if row["id"] == "genre-Drama")["items"]), 4)
+        row_ids = [
+            item["id"]
+            for row in movies["rows"]
+            for item in row["items"]
+        ]
+        self.assertEqual(len(row_ids), len(set(row_ids)))
+        comedy = next(row for row in movies["rows"] if row["id"] == "genre-Comedy")
+        self.assertEqual([item["id"] for item in comedy["items"]], ["verified-4", "verified-0"])
+        self.assertEqual(len(next(row for row in next_movies["rows"] if row["id"] == "genre-Drama")["items"]), 3)
         self.assertTrue(all(item["tags"][0]["value"] == "Drama" for item in
                             next(row for row in dramas["rows"] if row["id"] == "genre-Drama")["items"]))
         self.assertEqual([item["id"] for item in next(row for row in series["rows"]

@@ -79,8 +79,7 @@ button:disabled { cursor: not-allowed; }
 .intro-brand { position: relative; z-index: 1; display: grid; place-items: center; width: min(82vw, 560px); transform-origin: top left; }
 .intro-morph { display: block; width: 100%; height: auto; overflow: visible; filter: drop-shadow(0 0 26px rgba(0, 128, 255, .22)); }
 .m-frame { transform-box: fill-box; transform-origin: 7.3% 32.6%; animation: m-in .5s ease both; }
-/* The O rides in from the right edge and wipes the wordmark open, right to left.
-   Letters never move: a mask tied to the O's leading edge uncovers them. */
+/* The O sweeps right to left; its leading-edge mask reveals stationary letters. */
 .m-o { transform-box: fill-box; transform-origin: center; animation: m-o-sweep 2.2s .5s cubic-bezier(.42, 0, .2, 1) both; }
 .m-reveal { transform-box: view-box; transform-origin: 0 0; animation: m-reveal 2.2s .5s cubic-bezier(.42, 0, .2, 1) both; }
 .m-l { transform-box: fill-box; transform-origin: center; }
@@ -115,8 +114,8 @@ button:disabled { cursor: not-allowed; }
   100% { opacity: 1; transform: translateX(0) scale(1); filter: drop-shadow(0 0 16px rgba(0, 225, 255, .5)); }
 }
 @keyframes m-reveal {
-  0% { transform: translateX(582px); }
-  100% { transform: translateX(0); }
+  0% { transform: translateX(551px) scale(1.12); }
+  100% { transform: translateX(-.5px) scale(1); }
 }
 @keyframes intro-aura { from { opacity: .35; transform: scale(.92); } to { opacity: 1; transform: scale(1.06); } }
 @keyframes wordmark-in { from { opacity: 0; letter-spacing: .5em; } to { opacity: 1; letter-spacing: .34em; } }
@@ -195,20 +194,32 @@ h1 em, h2 em { color: var(--blue); font-style: normal; }
 .catalog-total span { color: #899699; font-size: 11px; }
 .catalog-toolbar { margin-bottom: 18px; }
 .catalog-search-wrap { max-width: 520px; }
-#catalog-grid.catalog-loading { opacity: .5; pointer-events: none; transition: opacity .15s ease; }
-#catalog-grid.catalog-loading { opacity: .5; pointer-events: none; transition: opacity .15s ease; }
-#catalog-grid.catalog-loading::after {
-  position: absolute; z-index: 4; top: 50%; left: 50%;
-  width: 54px; height: 54px; margin: -27px 0 0 -27px;
-  background: url("assets/ovara-plus-mark.svg") center / contain no-repeat;
-  content: ""; opacity: .9;
-  animation: load-o-pulse 1.6s ease-in-out infinite;
-}
+#catalog-grid.catalog-loading { min-height: 220px; opacity: 1; pointer-events: none; }
 /* O-logo loader: stretches short → long, then long → short. The mark's ring
    center is opaque, so nothing behind it shows through. */
+.catalog-loading-indicator {
+  display: block;
+  grid-column: 1 / -1;
+  width: 54px;
+  height: 54px;
+  margin: 24px auto;
+  background:
+    radial-gradient(circle at 40.55% 40%, var(--ink) 0 13.1px, transparent 13.6px),
+    url("assets/ovara-plus-mark.svg") center / contain no-repeat;
+  animation: load-o-pulse 1.6s ease-in-out infinite;
+}
+#catalog-grid.catalog-loading .catalog-loading-indicator { margin: 82px auto; }
+.catalog-loading-indicator.compact {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  background:
+    radial-gradient(circle at 40.55% 40%, var(--ink) 0 5.8px, transparent 6.1px),
+    url("assets/ovara-plus-mark.svg") center / contain no-repeat;
+}
 @keyframes load-o-pulse {
-  0%, 100% { transform: translate(-50%, -50%) scaleX(.55) scaleY(.55); opacity: .55; }
-  50% { transform: translate(-50%, -50%) scaleX(1.15) scaleY(1.15); opacity: 1; }
+  0%, 100% { transform: scaleX(.55); opacity: .65; }
+  50% { transform: scaleX(1.15); opacity: 1; }
 }
 #catalog-grid { position: relative; }
 .mylist-rows { display: grid; gap: 18px; margin: 0 0 26px; }
