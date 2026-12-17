@@ -2888,6 +2888,94 @@ def deduplicate_recommendation_rows(rows):
     return unique_rows
 
 
+_VOD_RECOMMENDATION_CACHE = {}
+_VOD_RECOMMENDATION_CACHE_LOCK = threading.Lock()
+_VOD_RECOMMENDATION_REFRESHING = set()
+_VOD_RECOMMENDATION_CACHE_TTL = 300
+
+
+def build_vod_recommendations(kind, page_size, page, genre):
+    with closing(connect_db(timeout=8)) as db:
+        new_items = verified_vod_shelf(db, kind, page_size, page, genre, sort="new")
+        new_row = {
+            "id": "new", "title": "New", "sort": "Booming right now",
+            "items": new_items,
+        }
+        if not new_items:
+            new_row["note"] = "No verified titles in this row yet; the background catalog sync updates it automatically."
+        popular_items = verified_vod_shelf(
+            db, kind, page_size, page, genre,
+            sort="popular", exclude=new_items,
+        )
+        popular_row = {
+            "id": "popular", "title": "Popular", "sort": "Top of the top worldwide",
+            "items": popular_items,
+        }
+        if not popular_items:
+            popular_row["note"] = "No additional verified titles in this row yet; the background catalog sync updates it automatically."
+        genre_filters = SERIES_GENRE_FILTERS if kind == "series" else MOVIE_GENRE_FILTERS
+        buckets = genre_vod_shelves(
+            db, kind, genre_filters, page_size, exclude=new_items + popular_items,
+        )
+    rows = [new_row, popular_row]
+    for shelf_genre in genre_filters:
+        items = buckets.get(shelf_genre) or []
+        if items:
+            rows.append({"id": f"genre-{shelf_genre}", "title": shelf_genre,
+                         "sort": f"Best {shelf_genre} titles", "items": items})
+    rows = deduplicate_recommendation_rows(rows)
+    popular_row = next((row for row in rows if row["id"] == "popular"), popular_row)
+    return {"source": "catalog", "items": popular_row["items"], "rows": rows}
+
+
+def _refresh_vod_recommendation_cache(key, kind, page_size, page, genre):
+    try:
+        payload = build_vod_recommendations(kind, page_size, page, genre)
+    except sqlite3.Error as error:
+        print(f"[recommendations] cache refresh failed for {kind}: {error}", flush=True)
+    else:
+        with _VOD_RECOMMENDATION_CACHE_LOCK:
+            if len(_VOD_RECOMMENDATION_CACHE) >= 64 and key not in _VOD_RECOMMENDATION_CACHE:
+                oldest = min(_VOD_RECOMMENDATION_CACHE, key=lambda cache_key: _VOD_RECOMMENDATION_CACHE[cache_key]["ts"])
+                del _VOD_RECOMMENDATION_CACHE[oldest]
+            _VOD_RECOMMENDATION_CACHE[key] = {"ts": time.monotonic(), "payload": payload}
+    finally:
+        with _VOD_RECOMMENDATION_CACHE_LOCK:
+            _VOD_RECOMMENDATION_REFRESHING.discard(key)
+
+
+def cached_vod_recommendations(kind, page_size, page, genre):
+    key = (str(DATABASE), kind, page_size, page, genre.casefold())
+    with _VOD_RECOMMENDATION_CACHE_LOCK:
+        cached = _VOD_RECOMMENDATION_CACHE.get(key)
+        if cached:
+            if (time.monotonic() - cached["ts"] >= _VOD_RECOMMENDATION_CACHE_TTL
+                    and key not in _VOD_RECOMMENDATION_REFRESHING):
+                _VOD_RECOMMENDATION_REFRESHING.add(key)
+                threading.Thread(
+                    target=_refresh_vod_recommendation_cache,
+                    args=(key, kind, page_size, page, genre),
+                    name=f"vod-recommendations-{kind}",
+                    daemon=True,
+                ).start()
+            return cached["payload"]
+    payload = build_vod_recommendations(kind, page_size, page, genre)
+    with _VOD_RECOMMENDATION_CACHE_LOCK:
+        if len(_VOD_RECOMMENDATION_CACHE) >= 64:
+            oldest = min(_VOD_RECOMMENDATION_CACHE, key=lambda cache_key: _VOD_RECOMMENDATION_CACHE[cache_key]["ts"])
+            del _VOD_RECOMMENDATION_CACHE[oldest]
+        _VOD_RECOMMENDATION_CACHE[key] = {"ts": time.monotonic(), "payload": payload}
+    return payload
+
+
+def _warm_vod_recommendation_shelves():
+    for kind in ("movie", "series"):
+        try:
+            cached_vod_recommendations(kind, 12, 1, "")
+        except sqlite3.Error as error:
+            print(f"[recommendations] startup warm failed for {kind}: {error}", flush=True)
+
+
 def catalog_view_filters(section):
     section = (section or "live").strip().lower()
     if section == "radio":
@@ -5517,38 +5605,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             kind = "series" if path.endswith("/series") else "movie"
             if not title:
                 page_size = max(4, min(limit, 40))
-                with closing(connect_db(timeout=8)) as genre_db:
-                    new_items = verified_vod_shelf(genre_db, kind, page_size, page, genre, sort="new")
-                    new_row = {
-                        "id": "new", "title": "New", "sort": "Booming right now",
-                        "items": new_items,
-                    }
-                    if not new_items:
-                        new_row["note"] = "No verified titles in this row yet; the background catalog sync updates it automatically."
-                    popular_items = verified_vod_shelf(
-                        genre_db, kind, page_size, page, genre,
-                        sort="popular", exclude=new_items,
-                    )
-                    trending_row = {
-                        "id": "popular", "title": "Popular", "sort": "Top of the top worldwide",
-                        "items": popular_items,
-                    }
-                    if not popular_items:
-                        trending_row["note"] = "No additional verified titles in this row yet; the background catalog sync updates it automatically."
-                    prior_items = new_items + popular_items
-                    genre_filters = SERIES_GENRE_FILTERS if kind == "series" else MOVIE_GENRE_FILTERS
-                    buckets = genre_vod_shelves(
-                        genre_db, kind, genre_filters, page_size, exclude=prior_items,
-                    )
-                rows = [new_row, trending_row]
-                for genre in genre_filters:
-                    items = buckets.get(genre) or []
-                    if items:
-                        rows.append({"id": f"genre-{genre}", "title": genre,
-                                     "sort": f"Best {genre} titles", "items": items})
-                rows = deduplicate_recommendation_rows(rows)
-                trending_row = next((row for row in rows if row["id"] == "popular"), trending_row)
-                return self.send_json(200, {"source": "catalog", "items": trending_row["items"], "rows": rows})
+                return self.send_json(200, cached_vod_recommendations(kind, page_size, page, genre))
             with closing(connect_db()) as db:
                 _total, local_rows = fetch_catalog_page(
                     db, content_type=kind, query=title, limit=limit, category=genre, curated=True,
@@ -7283,6 +7340,11 @@ if __name__ == "__main__":
     start_vod_bulk_sync_background()
     start_vod_catalog_sync_background()
     threading.Thread(target=_warm_omdb_shelves, name="omdb-warm", daemon=True).start()
+    threading.Thread(
+        target=_warm_vod_recommendation_shelves,
+        name="vod-recommendations-warm",
+        daemon=True,
+    ).start()
     _refresh_catalog_counts_async()
     host = os.environ.get("OVARA_HOST", "0.0.0.0")
     port = int(os.environ.get("OVARA_PORT") or os.environ.get("PORT", "8768"))

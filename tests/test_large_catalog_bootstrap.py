@@ -26,6 +26,7 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
         ]
         for patch in self.patches:
             patch.start()
+        app._VOD_RECOMMENDATION_CACHE.clear()
         app.initialize_db()
         with closing(app.connect_db()) as db, db:
             db.executemany(
@@ -83,8 +84,13 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
                            '[{"url":"https://example.test/video.mp4"}]', 'movie', '', 1)"""
             )
         with mock.patch.object(app.movie_recommendations, "browse_shelves", side_effect=ValueError("not configured")):
-            status, payload, _ = self.get("/api/recommendations/movies?limit=4")
-        self.assertEqual(status, 200)
+            with mock.patch.object(app, "verified_vod_shelf", wraps=app.verified_vod_shelf) as shelf_builder:
+                status, payload, _ = self.get("/api/recommendations/movies?limit=4")
+                self.assertEqual(shelf_builder.call_count, 2)
+                status, cached_payload, _ = self.get("/api/recommendations/movies?limit=4")
+                self.assertEqual(shelf_builder.call_count, 2)
+            self.assertEqual(status, 200)
+            self.assertEqual(cached_payload, payload)
         self.assertEqual(payload["source"], "catalog")
         self.assertEqual(payload["items"], [])
         self.assertEqual([row["id"] for row in payload["rows"]], ["new", "popular"])
