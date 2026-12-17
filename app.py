@@ -2755,19 +2755,31 @@ def verified_imdb_id(db, row):
     return imdb_id if re.fullmatch(r"tt\d+", imdb_id) else ""
 
 
-def verified_vod_shelf(db, content_type, page_size, page, genre=""):
+def verified_vod_shelf(db, content_type, page_size, page, genre="", sort="new", exclude=()):
     """Return saved-source titles whose verified genre tags can be displayed."""
+    order_by = {
+        "new": "COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id",
+        "popular": (
+            "COALESCE(popularity, 0) DESC, COALESCE(rating_votes, 0) DESC, "
+            "COALESCE(imdb_rating, -1) DESC, COALESCE(tmdb_rating, -1) DESC, "
+            "COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id"
+        ),
+    }.get(sort, "COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id")
+    seen_ids, seen_titles = recommendation_exclusions(exclude, content_type)
     cursor = db.execute(
         f"""SELECT * FROM content WHERE enabled = 1 AND content_type = ?
             AND ({VERIFIED_VOD_METADATA_SQL}) AND ({PLAYABLE_VOD_SOURCE_SQL})
             AND ({IMDB_IDENTIFIED_VOD_SQL}) AND release_year >= 1900
-            ORDER BY COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id""",
+            ORDER BY {order_by}""",
         (content_type,),
     )
     skipped = 0
     items = []
     for row in cursor:
         item = catalog_item_from_row(row, False)
+        content_id, identity = recommendation_item_identity(item, content_type)
+        if content_id in seen_ids or identity in seen_titles:
+            continue
         tags = item["tags"]
         if genre and not any(tag["value"].casefold() == genre.casefold() for tag in tags):
             continue
@@ -2776,12 +2788,14 @@ def verified_vod_shelf(db, content_type, page_size, page, genre=""):
             continue
         items.append(item | {"content_id": row["id"], "year": row["release_year"],
                              "vote_average": row["tmdb_rating"], "search_query": row["title"]})
+        seen_ids.add(content_id)
+        seen_titles.add(identity)
         if len(items) == page_size:
             break
     return items
 
 
-def genre_vod_shelves(db, content_type, genres, page_size):
+def genre_vod_shelves(db, content_type, genres, page_size, exclude=()):
     """One DB pass over verified titles, bucketed per genre.
 
     Returns {genre: [items]}; genres with no titles map to an empty list so
@@ -2789,6 +2803,7 @@ def genre_vod_shelves(db, content_type, genres, page_size):
     """
     buckets = {genre: [] for genre in genres}
     lowered = {genre.casefold(): genre for genre in genres}
+    seen_ids, seen_titles = recommendation_exclusions(exclude, content_type)
     if not lowered:
         return buckets
     cursor = db.execute(
@@ -2800,39 +2815,45 @@ def genre_vod_shelves(db, content_type, genres, page_size):
     )
     for row in cursor:
         item = catalog_item_from_row(row, False)
+        content_id, identity = recommendation_item_identity(item, content_type)
+        if content_id in seen_ids or identity in seen_titles:
+            continue
         matched = {tag["value"].casefold() for tag in item["tags"]} & set(lowered)
         if not matched:
             continue
         payload = item | {"content_id": row["id"], "year": row["release_year"],
                           "vote_average": row["tmdb_rating"], "search_query": row["title"]}
-        for tag in matched:
-            bucket = buckets[lowered[tag]]
-            if len(bucket) < page_size:
+        for genre in genres:
+            bucket = buckets[genre]
+            if genre.casefold() in matched and len(bucket) < page_size:
                 bucket.append(payload)
+                seen_ids.add(content_id)
+                seen_titles.add(identity)
+                break
         if all(len(bucket) >= page_size for bucket in buckets.values()):
             break
     return buckets
 
 
-def vod_catalog_shelf(kind, limit, page, genre, row_id, title, sort):
-    """Live Cinemeta shelf. Records are persisted so cards are playable."""
-    loader = vod_catalog.trending if row_id == "popular" else vod_catalog.new_releases
-    try:
-        records = loader(kind, limit, page, genre)
-    except Exception:
-        records = []
-    if not records:
-        return {"id": row_id, "title": title, "sort": sort, "items": [],
-                "note": "The live catalog is unreachable right now."}
-    ids = [record["id"] for record in records]
-    saved = persist_shelf_records(records, ids)
-    items = []
-    for record in records:
-        row = saved.get(record["id"])
-        item = catalog_item_from_row(row, False) if row else shelf_item_from_record(record)
-        items.append(item | {"content_id": record["id"], "year": record.get("release_year"),
-                             "vote_average": None, "search_query": record.get("title")})
-    return {"id": row_id, "title": title, "sort": sort, "items": items}
+def recommendation_item_identity(item, content_type):
+    content_id = str(item.get("id") or item.get("content_id") or "")
+    identity = provider_title_key(
+        item.get("title"),
+        item.get("content_type") or content_type,
+        item.get("release_year") or item.get("year") or "",
+    )
+    return content_id, identity
+
+
+def recommendation_exclusions(items, content_type):
+    seen_ids = set()
+    seen_titles = set()
+    for item in items or []:
+        content_id, identity = recommendation_item_identity(item, content_type)
+        if content_id:
+            seen_ids.add(content_id)
+        seen_titles.add(identity)
+    return seen_ids, seen_titles
 
 
 def deduplicate_recommendation_rows(rows):
@@ -2843,12 +2864,7 @@ def deduplicate_recommendation_rows(rows):
     for row in rows:
         items = []
         for item in row.get("items") or []:
-            content_id = str(item.get("id") or item.get("content_id") or "")
-            identity = provider_title_key(
-                item.get("title"),
-                item.get("content_type") or "movie",
-                item.get("release_year") or item.get("year") or "",
-            )
+            content_id, identity = recommendation_item_identity(item, item.get("content_type") or "movie")
             if (content_id and content_id in seen_ids) or identity in seen_titles:
                 continue
             if content_id:
@@ -2858,60 +2874,6 @@ def deduplicate_recommendation_rows(rows):
         if items or row.get("note"):
             unique_rows.append(row | {"items": items})
     return unique_rows
-
-
-def shelf_item_from_record(record):
-    """Card payload straight from provider data, used when the DB is busy."""
-    return {
-        "id": record["id"],
-        "title": record.get("title") or "",
-        "content_type": record.get("content_type") or "movie",
-        "poster_url": record.get("poster_url") or "",
-        "release_year": record.get("release_year"),
-        "imdb_rating": record.get("imdb_rating"),
-        "genres": record.get("genres") or [],
-        "tags": [
-            {"category": "genre", "value": genre, "source": "cinemeta"}
-            for genre in (record.get("genres") or [])
-            if genre in catalog_metadata.CINEMETA_GENRES
-        ],
-    }
-
-
-def persist_shelf_records(records, ids):
-    """Save shelf records without letting a running sync stall the render.
-
-    Reads first (WAL readers never block) and only attempts a write when a
-    record is genuinely missing, so a long-running sync costs the render
-    nothing. The caller falls back to provider data for anything unsaved.
-    """
-    saved = {}
-    placeholders = ",".join("?" for _ in ids)
-    try:
-        with closing(connect_db(timeout=2)) as db:
-            saved = {
-                row["id"]: row
-                for row in db.execute(f"SELECT * FROM content WHERE id IN ({placeholders})", ids)
-            }
-            if len(saved) == len(ids):
-                return saved
-
-            def persist():
-                try:
-                    upsert_provider_records(db, records)
-                    db.commit()
-                except sqlite3.Error:
-                    db.rollback()
-                    raise
-
-            best_effort_write(persist, attempts=1, timeout=1)
-            saved = {
-                row["id"]: row
-                for row in db.execute(f"SELECT * FROM content WHERE id IN ({placeholders})", ids)
-            }
-    except sqlite3.Error:
-        pass
-    return saved
 
 
 def catalog_view_filters(section):
@@ -5543,18 +5505,30 @@ class OvaraHandler(BaseHTTPRequestHandler):
             kind = "series" if path.endswith("/series") else "movie"
             if not title:
                 page_size = max(4, min(limit, 40))
-                trending_row = vod_catalog_shelf(
-                    kind, page_size, page, genre, "popular", "Popular",
-                    "Top of the top worldwide",
-                )
-                new_row = vod_catalog_shelf(
-                    kind, page_size, page, genre, "new", "New",
-                    "Booming right now",
-                )
-                rows = [new_row, trending_row]
-                genre_filters = SERIES_GENRE_FILTERS if kind == "series" else MOVIE_GENRE_FILTERS
                 with closing(connect_db(timeout=8)) as genre_db:
-                    buckets = genre_vod_shelves(genre_db, kind, genre_filters, page_size)
+                    new_items = verified_vod_shelf(genre_db, kind, page_size, page, genre, sort="new")
+                    new_row = {
+                        "id": "new", "title": "New", "sort": "Booming right now",
+                        "items": new_items,
+                    }
+                    if not new_items:
+                        new_row["note"] = "No verified titles in this row yet; the background catalog sync updates it automatically."
+                    popular_items = verified_vod_shelf(
+                        genre_db, kind, page_size, page, genre,
+                        sort="popular", exclude=new_items,
+                    )
+                    trending_row = {
+                        "id": "popular", "title": "Popular", "sort": "Top of the top worldwide",
+                        "items": popular_items,
+                    }
+                    if not popular_items:
+                        trending_row["note"] = "No additional verified titles in this row yet; the background catalog sync updates it automatically."
+                    prior_items = new_items + popular_items
+                    genre_filters = SERIES_GENRE_FILTERS if kind == "series" else MOVIE_GENRE_FILTERS
+                    buckets = genre_vod_shelves(
+                        genre_db, kind, genre_filters, page_size, exclude=prior_items,
+                    )
+                rows = [new_row, trending_row]
                 for genre in genre_filters:
                     items = buckets.get(genre) or []
                     if items:

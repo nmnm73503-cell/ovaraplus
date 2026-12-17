@@ -103,6 +103,46 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in rows[0]["items"]], ["provider-a"])
         self.assertEqual([item["id"] for item in rows[1]["items"]], ["provider-c"])
 
+    def test_home_recommendations_use_local_catalog_without_provider_requests(self):
+        with closing(app.connect_db()) as db, db:
+            for n in range(10):
+                content_id = f"verified-local-{n}"
+                db.execute(
+                    """INSERT INTO content
+                       (id, title, category, description, servers_json, content_type, country,
+                        enabled, release_year, genres_json, metadata_source, metadata_status,
+                        metadata_match_score, popularity)
+                       VALUES (?, ?, 'Movies', '', '[{"url":"https://example.test/video.mp4"}]',
+                               'movie', '', 1, ?, '["Drama"]', 'wikidata', 'verified', 0.99, ?)""",
+                    (content_id, f"Local movie {n}", 2020 + n, 100 - n),
+                )
+                db.execute(
+                    """INSERT INTO wikidata_movie_metadata
+                       VALUES (?, ?, ?, 'matched', ?, ?, '[]', '["Drama"]', '2026-01-01')""",
+                    (content_id, f"Local movie {n}", 2020 + n, f"Q{n + 1}", f"tt{n + 100}"),
+                )
+
+        status, payload, _ = self.get("/api/recommendations/movies?limit=4")
+        self.assertEqual(status, 200)
+        rows = {row["id"]: row for row in payload["rows"]}
+        self.assertEqual([item["title"] for item in rows["new"]["items"]], [
+            "Local movie 9", "Local movie 8", "Local movie 7", "Local movie 6",
+        ])
+        self.assertEqual([item["title"] for item in rows["popular"]["items"]], [
+            "Local movie 0", "Local movie 1", "Local movie 2", "Local movie 3",
+        ])
+        self.assertEqual([item["title"] for item in rows["genre-Drama"]["items"]], [
+            "Local movie 5", "Local movie 4",
+        ])
+        row_titles = [
+            item["title"]
+            for row in payload["rows"]
+            for item in row["items"]
+        ]
+        self.assertEqual(len(row_titles), len(set(row_titles)))
+        app.vod_catalog.trending.assert_not_called()
+        app.vod_catalog.new_releases.assert_not_called()
+
     def test_verified_genres_appear_on_home_shelves_and_first_in_grid(self):
         with closing(app.connect_db()) as db, db:
             for n in range(5):
@@ -146,25 +186,26 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
             _, next_movies, _ = self.get("/api/recommendations/movies?limit=4&page=2")
             _, dramas, _ = self.get("/api/recommendations/movies?limit=4&genre=Drama")
             _, series, _ = self.get("/api/recommendations/series?limit=4")
-        first = next(row for row in movies["rows"] if row["id"] == "genre-Drama")
-        self.assertEqual(first["id"], "genre-Drama")
-        self.assertEqual(len(first["items"]), 3)
-        self.assertTrue(all(item["tags"] for item in first["items"]))
+        first = next(row for row in movies["rows"] if row["id"] == "new")
+        self.assertEqual(len(first["items"]), 4)
+        self.assertTrue(all(item["tags"] and item["tags"][0]["value"] == "Drama"
+                            for item in first["items"] if item["id"] != "verified-4"))
         row_ids = [
             item["id"]
             for row in movies["rows"]
             for item in row["items"]
         ]
         self.assertEqual(len(row_ids), len(set(row_ids)))
-        comedy = next(row for row in movies["rows"] if row["id"] == "genre-Comedy")
-        self.assertEqual([item["id"] for item in comedy["items"]], ["verified-4", "verified-0"])
-        self.assertEqual(len(next(row for row in next_movies["rows"] if row["id"] == "genre-Drama")["items"]), 3)
-        self.assertTrue(all(item["tags"][0]["value"] == "Drama" for item in
-                            next(row for row in dramas["rows"] if row["id"] == "genre-Drama")["items"]))
-        self.assertEqual([item["id"] for item in next(row for row in series["rows"]
-                         if row["id"] == "genre-Drama")["items"]], ["vod-tvmaze-42"])
-        self.assertEqual(sorted(row["id"] for row in movies["rows"] if row["id"].startswith("genre-")),
-                         ["genre-Comedy", "genre-Drama"])
+        self.assertIn("verified-4", row_ids)
+        self.assertFalse(any(row["id"].startswith("genre-") for row in movies["rows"]))
+        filtered_new = next(row for row in dramas["rows"] if row["id"] == "new")
+        self.assertTrue(all(item["tags"][0]["value"] == "Drama" for item in filtered_new["items"]))
+        series_new = next(row for row in series["rows"] if row["id"] == "new")
+        self.assertEqual([item["id"] for item in series_new["items"]], ["vod-tvmaze-42"])
+        self.assertFalse(any(row["id"].startswith("genre-") for row in series["rows"]))
+        self.assertTrue(all(len({item["id"] for row in payload["rows"] for item in row["items"]})
+                            == sum(len(row["items"]) for row in payload["rows"])
+                            for payload in (next_movies, dramas, series)))
         _, grid, _ = self.get("/api/catalog?view=movie&limit=6&sort=verified")
         self.assertEqual(grid["total"], 5)
         self.assertNotIn("junk", [item["id"] for item in grid["items"]])
