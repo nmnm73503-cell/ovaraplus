@@ -15,6 +15,7 @@ const state = {
   catalogRenderGeneration: 0,
   catalogPage: 0,
   shelfShift: 1,
+  expandedGenre: "",
   facets: { countries: [], categories: [] },
   recommendations: [],
   countryUserPicked: false,
@@ -781,13 +782,11 @@ async function loadFacets() {
 }
 
 async function renderFilters() {
-  const useCategories = state.view === "movies" || state.view === "series";
   const useCountries = state.view === "live" || state.view === "radio";
-  if (usesPaginatedCatalog() && (useCategories || useCountries)) {
+  if (usesPaginatedCatalog() && useCountries) {
     await loadFacets();
   }
   let countries = [];
-  let categories = [];
   if (useCountries) {
     if (usesPaginatedCatalog()) {
       countries = state.facets.countries;
@@ -798,23 +797,11 @@ async function renderFilters() {
         .sort((a, b) => a.localeCompare(b));
     }
   }
-  if (useCategories) {
-    if (usesPaginatedCatalog()) {
-      categories = state.view === "movies" ? MOVIE_GENRE_FILTERS : SERIES_GENRE_FILTERS;
-    } else {
-      categories = state.view === "movies" ? MOVIE_GENRE_FILTERS : SERIES_GENRE_FILTERS;
-    }
-  }
   const filters = ["All countries", ...countries];
-  const categoryFilters = [
-    { label: "All", value: "" },
-    ...categories.map((category) => ({ label: category || "Unclassified", value: category || "Unclassified" })),
-  ];
   if (!filters.includes(state.country)) state.country = "All countries";
-  if (!categoryFilters.some((filter) => filter.value === state.category)) state.category = "";
-  const showFilters = useCategories || useCountries;
-  $("#country-browser").classList.toggle("hidden", !showFilters);
-  $("#country-browser > span").textContent = useCategories ? "CATEGORY" : "COUNTRY";
+  // Movies/series browse is rows-only: the genre bar is gone, genre rows carry the filters.
+  $("#country-browser").classList.toggle("hidden", !useCountries);
+  $("#country-browser > span").textContent = "COUNTRY";
   if (useCountries && countries.length) {
     const shortCodes = countries.filter((c) => /^[A-Za-z]{2}$/.test(String(c)));
     agentDebugLog("app.js:renderFilters", "country facets", {
@@ -824,24 +811,17 @@ async function renderFilters() {
       shortCodeSample: shortCodes.slice(0, 6),
     }, "D");
   }
-  $("#filters").innerHTML = (useCategories ? categoryFilters : filters).map((filter) => {
-    const active = useCategories ? state.category === filter.value : state.country === filter;
-    const data = useCategories ? `data-category="${escapeHTML(filter.value)}"` : `data-country="${escapeHTML(filter)}"`;
-    const label = useCategories ? filter.label : displayCountryName(filter);
-    return `<button class="filter-button ${active ? "active" : ""}" ${data}>${escapeHTML(label)}</button>`;
-  }).join("");
+  $("#filters").innerHTML = useCountries
+    ? filters.map((filter) => {
+      const active = state.country === filter;
+      return `<button class="filter-button ${active ? "active" : ""}" data-country="${escapeHTML(filter)}">${escapeHTML(displayCountryName(filter))}</button>`;
+    }).join("")
+    : "";
   $$("[data-country]").forEach((button) => button.addEventListener("click", () => {
     state.countryUserPicked = true;
     state.country = button.dataset.country;
     try { sessionStorage.setItem("ovara-country-picked", "1"); } catch { /* ignore */ }
     renderFilters();
-    void renderCatalog();
-  }));
-  $$("[data-category]").forEach((button) => button.addEventListener("click", () => {
-    state.category = button.dataset.category;
-    state.catalogPage = 0;
-    state.shelfShift = 1;
-    void renderFilters();
     void renderCatalog();
   }));
 }
@@ -852,8 +832,9 @@ function applyCatalogHeaderUi(searching) {
   $("#catalog-title").textContent = title;
   $("#catalog-description").textContent = description + localFirstHint();
   $("#catalog-count-label").textContent = countLabel;
-  const showFilters = ["live", "radio", "movies", "series"].includes(state.view);
+  const showFilters = ["live", "radio"].includes(state.view);
   $("#country-browser").classList.toggle("hidden", !showFilters);
+  $("#genre-back")?.classList.toggle("hidden", !state.expandedGenre);
   $("#collection")?.classList.toggle("radio-view", state.view === "radio");
   $("#radio-stage")?.classList.toggle("hidden", state.view !== "radio");
   return countLabel;
@@ -889,7 +870,7 @@ async function loadRecommendations(force = false) {
   const hero = $("#browse-hero");
   if (!block || !rowsHost) return;
   const shelf = state.view === "series" ? "series" : state.view === "movies" ? "movies" : "";
-  if (!shelf || viewSearchText()) {
+  if (!shelf || viewSearchText() || state.expandedGenre) {
     block.classList.add("hidden");
     return;
   }
@@ -924,12 +905,8 @@ function paintBrowseShelves(rows, note = "") {
   rowsHost.innerHTML = `${note ? `<p class="browse-source-note">${escapeHTML(note)}</p>` : ""}${usable.map((row) => `
     <section class="browse-row" id="shelf-${escapeHTML(row.id)}" data-row-id="${escapeHTML(row.id)}">
       <div class="browse-row-head">
-        <div><h2>${escapeHTML(row.title)}</h2><p class="browse-row-note">${escapeHTML([row.year, state.category, row.sort].filter(Boolean).join(" · "))}</p></div>
-        ${row.items?.length ? `<div class="browse-row-actions">
-          ${state.shelfShift > 1 ? '<button type="button" class="small-button" data-shelf-previous="1">Previous</button>' : ""}
-          <button type="button" class="small-button" data-shelf-more="1">More</button>
-          <button type="button" class="small-button" data-shelf-jump="grid">Full library</button>
-        </div>` : ""}
+        <div><h2>${escapeHTML(row.title)}</h2><p class="browse-row-note">${escapeHTML([row.year, row.sort].filter(Boolean).join(" · "))}</p></div>
+        ${row.items?.length ? `<button type="button" class="row-more" data-row-more="${escapeHTML(row.id)}" aria-label="More ${escapeHTML(row.title)}">›</button>` : ""}
       </div>
       ${row.items?.length ? `<div class="browse-rail-wrap">
         <button type="button" class="rail-arrow rail-arrow-left" data-rail-scroll="-1" aria-label="Scroll ${escapeHTML(row.title)} left">‹</button>
@@ -1029,10 +1006,21 @@ async function renderCatalog() {
   if (usesPaginatedCatalog() && state.view !== "my-list" && state.view !== "plan" && state.view !== "admin") {
     const renderId = ++state.catalogRenderGeneration;
     applyCatalogHeaderUi(searching);
+    // Movies/series browse is rows-only until the user searches or opens a
+    // genre's More grid; then the 5-column infinite-scroll grid takes over.
+    const rowsOnly = ["movies", "series"].includes(state.view) && !searching && !state.expandedGenre;
     $("#catalog-grid").replaceChildren();
-    $("#catalog-grid").classList.remove("hidden");
-    $("#catalog-pagination").innerHTML = "<span>Loading new releases…</span>";
+    $("#catalog-grid").classList.toggle("hidden", rowsOnly);
+    $("#catalog-pagination").innerHTML = rowsOnly ? "" : "<span>Loading new releases…</span>";
     await renderFilters();
+    if (rowsOnly) {
+      if (renderId !== state.catalogRenderGeneration) return;
+      $("#catalog-count").textContent = "";
+      $("#catalog-sentinel").classList.add("hidden");
+      $("#empty-catalog").classList.add("hidden");
+      void loadRecommendations();
+      return;
+    }
     agentDebugLog("app.js:renderCatalog", "grid loading reset", {
       view: state.view,
       searching,
@@ -1207,7 +1195,7 @@ async function renderCatalog() {
   }
   $("#catalog-count").textContent = items.length;
   $("#catalog-count-label").textContent = countLabel;
-  const showFilters = ["live", "radio", "movies", "series"].includes(state.view);
+  const showFilters = ["live", "radio"].includes(state.view);
   $("#country-browser").classList.toggle("hidden", !showFilters);
   $("#catalog-grid").classList.toggle("hidden", items.length === 0);
   const empty = $("#empty-catalog");
@@ -1393,11 +1381,11 @@ async function loadTitleRelated(item) {
     const kind = item.content_type === "series" ? "series" : "movies";
     const data = await request(`/api/recommendations/${kind}?limit=18`);
     if (state.activeContent?.id !== item.id) return;
-    const row = (data.rows || []).find((entry) => entry.id === "verified");
+    const row = (data.rows || []).find((entry) => entry.items?.length);
     const items = (row?.items || []).filter((entry) => (entry.id || entry.content_id) !== item.id);
     host.innerHTML = items.length
       ? `<div class="browse-row"><div class="browse-row-head"><h2>More ${kind}</h2></div><div class="browse-rail">${items.map(renderRecommendationCard).join("")}</div></div>`
-      : '<p class="browse-row-note">No more verified titles are available here yet.</p>';
+      : '<p class="browse-row-note">No more titles are available here yet.</p>';
   } catch (error) {
     if (state.activeContent?.id === item.id) {
       host.innerHTML = `<p class="recommendations-empty">${escapeHTML(error.message)}</p>`;
@@ -2362,6 +2350,7 @@ function navigate(view) {
   $(".catalog-toolbar")?.classList.toggle("hidden", !catalogView);
   if (view === "movies" || view === "series") {
     state.category = state.category || "";
+    state.expandedGenre = "";
   }
   $("#collection")?.classList.toggle("radio-view", view === "radio");
   $("#radio-stage")?.classList.toggle("hidden", view !== "radio");
@@ -3150,14 +3139,22 @@ function wireEvents() {
   }));
   $("#catalog-search-input")?.addEventListener("input", (event) => {
     state.catalogPage = 0;
+    state.expandedGenre = "";
     setViewSearchText(event.target.value);
     void renderCatalog();
   });
   $("#catalog-search-clear")?.addEventListener("click", () => {
     state.catalogPage = 0;
+    state.expandedGenre = "";
     setViewSearchText("");
     void renderCatalog();
     $("#catalog-search-input")?.focus();
+  });
+  $("#genre-back")?.addEventListener("click", () => {
+    state.catalogPage = 0;
+    state.expandedGenre = "";
+    state.category = "";
+    void renderCatalog();
   });
   $("#title-stage-close")?.addEventListener("click", () => {
     const modal = $("#player-modal");
@@ -3183,26 +3180,15 @@ function wireEvents() {
       }
       return;
     }
-    const previous = event.target.closest("[data-shelf-previous]");
-    if (previous) {
-      state.shelfShift = Math.max(1, (state.shelfShift || 1) - 1);
-      void loadRecommendations(true);
-      return;
-    }
-    const more = event.target.closest("[data-shelf-more]");
-    if (more) {
-      state.shelfShift = Math.min(500, (state.shelfShift || 1) + 1);
-      void loadRecommendations(true);
-      return;
-    }
-    const jump = event.target.closest("[data-shelf-jump]");
-    if (jump) {
-      const target = jump.dataset.shelfJump === "new"
-        ? "#shelf-new"
-        : jump.dataset.shelfJump === "popular"
-          ? "#shelf-popular"
-          : "#catalog-grid";
-      document.querySelector(target)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    const moreRow = event.target.closest("[data-row-more]");
+    if (moreRow) {
+      const rowId = moreRow.dataset.rowMore || "";
+      if (rowId.startsWith("genre-")) state.category = rowId.slice("genre-".length);
+      state.expandedGenre = rowId;
+      state.catalogPage = 0;
+      state.searchByView[state.view] = "";
+      syncCatalogSearchUi();
+      void renderCatalog();
       return;
     }
     const button = event.target.closest("[data-recommend-title]");

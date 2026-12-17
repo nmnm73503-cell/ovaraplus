@@ -2781,6 +2781,39 @@ def verified_vod_shelf(db, content_type, page_size, page, genre=""):
     return items
 
 
+def genre_vod_shelves(db, content_type, genres, page_size):
+    """One DB pass over verified titles, bucketed per genre.
+
+    Returns {genre: [items]}; genres with no titles map to an empty list so
+    the caller can skip those rows entirely.
+    """
+    buckets = {genre: [] for genre in genres}
+    lowered = {genre.casefold(): genre for genre in genres}
+    if not lowered:
+        return buckets
+    cursor = db.execute(
+        f"""SELECT * FROM content WHERE enabled = 1 AND content_type = ?
+            AND ({VERIFIED_VOD_METADATA_SQL}) AND ({PLAYABLE_VOD_SOURCE_SQL})
+            AND ({IMDB_IDENTIFIED_VOD_SQL}) AND release_year >= 1900
+            ORDER BY COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id""",
+        (content_type,),
+    )
+    for row in cursor:
+        item = catalog_item_from_row(row, False)
+        matched = {tag["value"].casefold() for tag in item["tags"]} & set(lowered)
+        if not matched:
+            continue
+        payload = item | {"content_id": row["id"], "year": row["release_year"],
+                          "vote_average": row["tmdb_rating"], "search_query": row["title"]}
+        for tag in matched:
+            bucket = buckets[lowered[tag]]
+            if len(bucket) < page_size:
+                bucket.append(payload)
+        if all(len(bucket) >= page_size for bucket in buckets.values()):
+            break
+    return buckets
+
+
 def vod_catalog_shelf(kind, limit, page, genre, row_id, title, sort):
     """Live Cinemeta shelf. Records are persisted so cards are playable."""
     loader = vod_catalog.trending if row_id == "popular" else vod_catalog.new_releases
@@ -5485,8 +5518,6 @@ class OvaraHandler(BaseHTTPRequestHandler):
             kind = "series" if path.endswith("/series") else "movie"
             if not title:
                 page_size = max(4, min(limit, 40))
-                with closing(connect_db(timeout=8)) as db:
-                    verified_items = verified_vod_shelf(db, kind, page_size, page, genre)
                 trending_row = vod_catalog_shelf(
                     kind, page_size, page, genre, "popular", "Popular",
                     "Top of the top worldwide",
@@ -5496,9 +5527,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     "Booming right now",
                 )
                 rows = [new_row, trending_row]
-                if verified_items:
-                    rows.append({"id": "verified", "title": "Explore by genre",
-                                 "sort": "Titles with verified genre tags", "items": verified_items})
+                genre_filters = SERIES_GENRE_FILTERS if kind == "series" else MOVIE_GENRE_FILTERS
+                with closing(connect_db(timeout=8)) as genre_db:
+                    buckets = genre_vod_shelves(genre_db, kind, genre_filters, page_size)
+                for genre in genre_filters:
+                    items = buckets.get(genre) or []
+                    if items:
+                        rows.append({"id": f"genre-{genre}", "title": genre,
+                                     "sort": f"Best {genre} titles", "items": items})
                 return self.send_json(200, {"source": "catalog", "items": trending_row["items"], "rows": rows})
             with closing(connect_db()) as db:
                 _total, local_rows = fetch_catalog_page(

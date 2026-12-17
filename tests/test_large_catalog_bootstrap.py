@@ -133,15 +133,17 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
             _, next_movies, _ = self.get("/api/recommendations/movies?limit=4&page=2")
             _, dramas, _ = self.get("/api/recommendations/movies?limit=4&genre=Drama")
             _, series, _ = self.get("/api/recommendations/series?limit=4")
-        first = next(row for row in movies["rows"] if row["id"] == "verified")
-        self.assertEqual(first["id"], "verified")
+        first = next(row for row in movies["rows"] if row["id"] == "genre-Drama")
+        self.assertEqual(first["id"], "genre-Drama")
         self.assertEqual(len(first["items"]), 4)
         self.assertTrue(all(item["tags"] for item in first["items"]))
-        self.assertEqual(len(next(row for row in next_movies["rows"] if row["id"] == "verified")["items"]), 1)
+        self.assertEqual(len(next(row for row in next_movies["rows"] if row["id"] == "genre-Drama")["items"]), 4)
         self.assertTrue(all(item["tags"][0]["value"] == "Drama" for item in
-                            next(row for row in dramas["rows"] if row["id"] == "verified")["items"]))
+                            next(row for row in dramas["rows"] if row["id"] == "genre-Drama")["items"]))
         self.assertEqual([item["id"] for item in next(row for row in series["rows"]
-                         if row["id"] == "verified")["items"]], ["vod-tvmaze-42"])
+                         if row["id"] == "genre-Drama")["items"]], ["vod-tvmaze-42"])
+        self.assertEqual(sorted(row["id"] for row in movies["rows"] if row["id"].startswith("genre-")),
+                         ["genre-Comedy", "genre-Drama"])
         _, grid, _ = self.get("/api/catalog?view=movie&limit=6&sort=verified")
         self.assertEqual(grid["total"], 5)
         self.assertNotIn("junk", [item["id"] for item in grid["items"]])

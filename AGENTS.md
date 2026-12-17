@@ -105,3 +105,12 @@ what result it will produce or what decision it will inform, **do not make it**.
   that acts on that knowledge.
 - **Before any long chain** (build, deploy, multi-probe recon), state in one line what success
   looks like. If the chain can't reach that outcome, shorten it or skip it.
+
+## 13. Log your mistakes here, immediately
+
+When you make a mistake — taking too long, looping on the same check, doing unnecessary work,
+ignoring or missing something the user explicitly asked for — add one line to this section the
+moment you notice it. Format: `- <date>: <what went wrong> — <why it happened> — <the fix>`.
+Do not wait until the end of the task; do not silently repeat the pattern.
+
+### Mistake log
