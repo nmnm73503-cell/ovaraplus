@@ -143,6 +143,31 @@ class LargeCatalogBootstrapTests(unittest.TestCase):
         app.vod_catalog.trending.assert_not_called()
         app.vod_catalog.new_releases.assert_not_called()
 
+    def test_home_shelf_rankings_use_covering_order_indexes(self):
+        orderings = {
+            "content_vod_home_new": "release_year DESC, title COLLATE NOCASE, id",
+            "content_vod_home_popular": (
+                "COALESCE(popularity, 0) DESC, COALESCE(rating_votes, 0) DESC, "
+                "COALESCE(imdb_rating, -1) DESC, COALESCE(tmdb_rating, -1) DESC, "
+                "release_year DESC, title COLLATE NOCASE, id"
+            ),
+        }
+        with closing(app.connect_db()) as db:
+            for index_name, ordering in orderings.items():
+                plan = db.execute(
+                    f"""EXPLAIN QUERY PLAN SELECT id FROM content
+                        WHERE content_type = ? AND enabled = 1
+                          AND ({app.VERIFIED_VOD_METADATA_SQL})
+                          AND ({app.PLAYABLE_VOD_SOURCE_SQL})
+                          AND ({app.IMDB_IDENTIFIED_VOD_SQL})
+                          AND release_year >= 1900
+                        ORDER BY {ordering}""",
+                    ("movie",),
+                ).fetchall()
+                details = [row["detail"] for row in plan]
+                self.assertTrue(any(index_name in detail for detail in details), details)
+                self.assertFalse(any("USE TEMP B-TREE FOR ORDER BY" in detail for detail in details), details)
+
     def test_verified_genres_appear_on_home_shelves_and_first_in_grid(self):
         with closing(app.connect_db()) as db, db:
             for n in range(5):

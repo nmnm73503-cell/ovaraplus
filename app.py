@@ -1499,6 +1499,18 @@ def initialize_db():
                ON content (content_type, enabled, release_year DESC, imdb_rating DESC,
                            tmdb_rating DESC, rating_votes DESC, popularity DESC)"""
         )
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS content_vod_home_new
+               ON content (content_type, enabled, release_year DESC, title COLLATE NOCASE, id)"""
+        )
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS content_vod_home_popular
+               ON content (
+                   content_type, enabled, COALESCE(popularity, 0) DESC,
+                   COALESCE(rating_votes, 0) DESC, COALESCE(imdb_rating, -1) DESC,
+                   COALESCE(tmdb_rating, -1) DESC, release_year DESC, title COLLATE NOCASE, id
+               )"""
+        )
         for row in db.execute(
             """SELECT id, title, category, description, content_type, country, poster_url, release_year,
                       servers_json
@@ -2758,13 +2770,13 @@ def verified_imdb_id(db, row):
 def verified_vod_shelf(db, content_type, page_size, page, genre="", sort="new", exclude=()):
     """Return saved-source titles whose verified genre tags can be displayed."""
     order_by = {
-        "new": "COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id",
+        "new": "release_year DESC, title COLLATE NOCASE, id",
         "popular": (
             "COALESCE(popularity, 0) DESC, COALESCE(rating_votes, 0) DESC, "
             "COALESCE(imdb_rating, -1) DESC, COALESCE(tmdb_rating, -1) DESC, "
-            "COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id"
+            "release_year DESC, title COLLATE NOCASE, id"
         ),
-    }.get(sort, "COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id")
+    }.get(sort, "release_year DESC, title COLLATE NOCASE, id")
     seen_ids, seen_titles = recommendation_exclusions(exclude, content_type)
     cursor = db.execute(
         f"""SELECT * FROM content WHERE enabled = 1 AND content_type = ?
@@ -2810,7 +2822,7 @@ def genre_vod_shelves(db, content_type, genres, page_size, exclude=()):
         f"""SELECT * FROM content WHERE enabled = 1 AND content_type = ?
             AND ({VERIFIED_VOD_METADATA_SQL}) AND ({PLAYABLE_VOD_SOURCE_SQL})
             AND ({IMDB_IDENTIFIED_VOD_SQL}) AND release_year >= 1900
-            ORDER BY COALESCE(NULLIF(release_year, 0), 0) DESC, title COLLATE NOCASE, id""",
+            ORDER BY release_year DESC, title COLLATE NOCASE, id""",
         (content_type,),
     )
     for row in cursor:
