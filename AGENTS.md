@@ -114,3 +114,4 @@ moment you notice it. Format: `- <date>: <what went wrong> — <why it happened>
 Do not wait until the end of the task; do not silently repeat the pattern.
 
 ### Mistake log
+- 2026-12-17: Commit body encoded the co-author trailer with literal `\n` sequences — shell quoting preserved the backslashes — use a heredoc or separate `-m` arguments and verify with `git show -s --format=%B`.
