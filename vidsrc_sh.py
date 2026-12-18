@@ -178,12 +178,16 @@ def resolve_vidsrc_stream(imdb_id, content_type, season=0, episode=0):
         raise ValueError(f"vidsrc.sh resolve failed: {error}") from error
 
 
-def vidsrc_server(imdb_id, content_type, season=0, episode=0):
+def vidsrc_server(imdb_id, content_type, season=0, episode=0, register_hls_server=None):
     """Resolve and register the stream, returning a playback server dict.
 
     Returns None when the chain fails so callers can keep their next server.
+    ``register_hls_server`` must be passed by the caller: app.py runs as
+    ``__main__``, so importing it here would create a second module instance
+    whose MEDIA_SOURCES dict is invisible to the request handler.
     """
-    from app import register_hls_server  # late import avoids a cycle
+    if register_hls_server is None:
+        raise TypeError("vidsrc_server requires register_hls_server from the caller")
 
     try:
         resolved = resolve_vidsrc_stream(imdb_id, content_type, season, episode)

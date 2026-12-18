@@ -7,11 +7,12 @@
   <title>OVARA+ | Entertainment, elevated</title>
   <link rel="icon" type="image/svg+xml" href="/assets/ovara-plus-mark.svg?v=20261214plus">
   <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261216local">
-  <link rel="stylesheet" href="styles.css?v=20261215title">
+  <link rel="stylesheet" href="styles.css?v=20261217logo4">
 </head>
 <body>
   <div class="intro" id="intro" aria-label="Ovara Plus">
-    <div class="intro-brand">
+    <div class="intro-brand"></div>
+    <template id="logo-morph-template">
       <svg class="intro-morph" viewBox="0 0 620 180" fill="none" aria-hidden="true">
         <defs>
           <linearGradient id="intro-letters" x1="0" y1="0" x2="0" y2="1">
@@ -31,7 +32,9 @@
             <feComposite in="SourceGraphic" in2="blur" operator="over"/>
           </filter>
           <mask id="intro-reveal" maskUnits="userSpaceOnUse" x="0" y="0" width="620" height="180">
-            <rect class="m-reveal" x="16" y="0" width="604" height="180" fill="#fff"/>
+            <rect x="0" y="0" width="620" height="180" fill="#000"/>
+            <path class="m-reveal-frontier" fill="#fff"
+              d="M125 0H620V180H125V122H70A55 55 0 0 0 70 12H125Z"/>
           </mask>
         </defs>
         <g class="m-frame">
@@ -41,13 +44,15 @@
             <path class="m-l m-r" d="M338 110V24h42c31 0 31 44 0 44h-42m35 0 44 42"/>
             <path class="m-l m-a2" d="M432 110l41-86 41 86m-65-32h48"/>
           </g>
-          <ellipse class="m-o" cx="70" cy="67" rx="48" ry="48" stroke="url(#intro-ring)" stroke-width="13" filter="url(#intro-glow)"/>
-          <rect class="m-line" x="30" y="123" width="503" height="14" fill="url(#intro-line)"/>
-          <path class="m-plus" d="M545 104h14v19h19v14h-19v19h-14v-19h-19v-14h19z"
-                fill="url(#intro-plus)" stroke="#d7fffc" stroke-width="1.5" stroke-linejoin="round" filter="url(#intro-glow)"/>
+          <g class="m-short-move">
+            <ellipse class="m-o" cx="70" cy="67" rx="48" ry="48" stroke="url(#intro-ring)" stroke-width="13" filter="url(#intro-glow)"/>
+            <rect class="m-line" x="30" y="123" width="503" height="14" fill="url(#intro-line)"/>
+            <path class="m-plus" d="M545 104h14v19h19v14h-19v19h-14v-19h-19v-14h19z"
+                  fill="url(#intro-plus)" stroke="#d7fffc" stroke-width="1.5" stroke-linejoin="round" filter="url(#intro-glow)"/>
+          </g>
         </g>
       </svg>
-    </div>
+    </template>
     <div class="intro-tagline">ENTERTAINMENT, ELEVATED</div>
   </div>
 
@@ -289,6 +294,7 @@
             <button type="button" class="live-control" id="player-skip-fwd" aria-label="Forward 10 seconds" title="Forward 10 seconds">+10s</button>
             <button type="button" class="live-control" id="player-mute" aria-label="Mute" title="Mute or unmute">🔊</button>
             <button type="button" class="hidden player-sound-start" id="player-sound-start" aria-hidden="true">Tap for sound</button>
+            <select id="player-captions" class="player-caption-select hidden" aria-label="Captions"></select>
             <span class="live-channel-label" id="player-live-title"></span>
           </div>
           <div class="live-control-group">
@@ -358,6 +364,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="/assets/vendor/hls.min.js?v=1.6.15" defer></script>
   <script src="config.js?v=20261214apk" defer></script>
-  <script src="app.js?v=20261215live3" defer></script>
+  <script src="app.js?v=20261218player6" defer></script>
 </body>
 </html>

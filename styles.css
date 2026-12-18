@@ -74,49 +74,45 @@ button:disabled { cursor: not-allowed; }
 .welcome-footer { justify-content: center; gap: 9px; color: #71819e; font-size: 9px; font-weight: 700; letter-spacing: .16em; }
 .welcome-footer span { color: var(--blue-bright); }
 
-.intro { position: fixed; z-index: 40; inset: 0; display: grid; place-content: center; justify-items: center; gap: 20px; overflow: hidden; background: #030817; animation: intro-out .3s 7s ease forwards; transition: background .7s ease; }
+.intro { position: fixed; z-index: 40; inset: 0; display: grid; place-content: center; justify-items: center; gap: 20px; overflow: hidden; background: #030817; transition: background .7s ease; }
 .intro::before { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 42%, rgba(0, 94, 255, .18), transparent 34%), radial-gradient(ellipse at 50% 56%, rgba(0, 229, 255, .08), transparent 48%); content: ""; animation: intro-aura 3.2s ease-in-out both; }
 .intro-brand { position: relative; z-index: 1; display: grid; place-items: center; width: min(82vw, 560px); transform-origin: top left; }
 .intro-morph { display: block; width: 100%; height: auto; overflow: visible; filter: drop-shadow(0 0 26px rgba(0, 128, 255, .22)); }
-.m-frame { transform-box: fill-box; transform-origin: 7.3% 32.6%; animation: m-in .5s ease both; }
-/* The O sweeps right to left; its leading-edge mask reveals stationary letters. */
-.m-o { transform-box: fill-box; transform-origin: center; animation: m-o-sweep 2.2s .5s cubic-bezier(.42, 0, .2, 1) both; }
-.m-reveal { transform-box: view-box; transform-origin: 0 0; animation: m-reveal 2.2s .5s cubic-bezier(.42, 0, .2, 1) both; }
+.m-frame { transform-box: fill-box; transform-origin: 7.3% 32.6%; }
+.m-short-move { transform-box: view-box; animation: m-short-shift .8s .45s cubic-bezier(.65, 0, .2, 1) both; }
+/* The short mark travels right first; then its O rolls left and reveals letters behind its circular edge. */
+.m-o { transform-box: fill-box; transform-origin: center; animation: m-o-sweep 2.3s 1.25s cubic-bezier(.42, 0, .2, 1) both; }
+.m-reveal-frontier { transform-box: view-box; animation: m-reveal 2.3s 1.25s cubic-bezier(.42, 0, .2, 1) both; }
 .m-l { transform-box: fill-box; transform-origin: center; }
-.m-line { transform-box: fill-box; transform-origin: left center; animation: m-line-grow .9s .35s cubic-bezier(.65, 0, .18, 1) both; }
-.m-plus { animation: m-plus-in .5s 2.5s cubic-bezier(.2, .8, .3, 1) both; }
+.m-line { transform-box: fill-box; transform-origin: right center; transform: translateX(-431px) scaleX(.16); animation: m-line-grow 2.3s 1.25s cubic-bezier(.42, 0, .2, 1) both; }
+.m-plus { transform: translateX(-431px); }
 .mobile-brand .plus { color: #00e9ed; }
 .intro-tagline { position: relative; z-index: 1; color: #aab9d6; font-size: 10px; font-weight: 700; opacity: 0; letter-spacing: .5em; animation: wordmark-in .7s 2.75s ease forwards; }
-.intro.retracting .m-frame { animation: m-push .9s cubic-bezier(.65, 0, .18, 1) both; }
-.intro.retracting .m-line { animation: m-line-shrink .9s cubic-bezier(.65, 0, .18, 1) both; }
-.intro.retracting .m-plus { animation: m-plus-dock .9s cubic-bezier(.65, 0, .18, 1) both; }
-.intro.retracting .m-l { animation: m-letter-out .4s cubic-bezier(.55, 0, .8, .4) both; }
-.intro.retracting .m-a1 { animation-delay: .07s; }
-.intro.retracting .m-r { animation-delay: .14s; }
-.intro.retracting .m-a2 { animation-delay: .21s; }
+.intro.retracting .m-short-move { animation: m-short-return .8s 1.25s cubic-bezier(.65, 0, .2, 1) both; }
+.intro.retracting .m-o { animation: m-o-return 1.25s cubic-bezier(.65, 0, .2, 1) both; }
+.intro.retracting .m-line { transform-origin: right center; animation: m-line-shrink 1.25s cubic-bezier(.65, 0, .2, 1) both; }
+.intro.retracting .m-reveal-frontier { animation: m-reveal-return 1.25s cubic-bezier(.65, 0, .2, 1) both; }
 .intro.retracting .intro-tagline { animation: intro-out .45s ease forwards; }
 .intro.docking { background: transparent; }
 .intro.docking::before { animation: intro-out .7s ease forwards; }
 .intro-destination { opacity: 0; }
 @keyframes m-in { from { opacity: 0; transform: translateY(14px) scale(.96); } to { opacity: 1; transform: none; } }
 @keyframes m-letter-in { from { opacity: 0; transform: translateY(10px) scale(.8); } to { opacity: 1; transform: none; } }
-@keyframes m-letter-out { to { opacity: 0; transform: translateY(12px) scale(.9); } }
-@keyframes m-line-grow { from { transform: scaleX(.16); } to { transform: scaleX(1); } }
-@keyframes m-line-shrink { to { transform: scaleX(.16); } }
-@keyframes m-plus-in { from { opacity: 0; transform: translateX(-431px) scale(.7); } to { opacity: 1; transform: none; } }
-@keyframes m-plus-dock { to { transform: translateX(-431px); } }
-@keyframes m-push { to { transform: translate(211px, -8px) scale(1.5); } }
+@keyframes m-short-shift { from { transform: translateX(226px); } to { transform: translateX(431px); } }
+@keyframes m-short-return { from { transform: translateX(431px); } to { transform: translateX(226px); } }
+@keyframes m-line-grow {
+  from { transform: translateX(-431px) scaleX(.16); transform-origin: right center; }
+  to { transform: translateX(-431px) scaleX(1); transform-origin: right center; }
+}
+@keyframes m-line-shrink {
+  from { transform: translateX(-431px) scaleX(1); transform-origin: right center; }
+  to { transform: translateX(-431px) scaleX(.16); transform-origin: right center; }
+}
 @keyframes m-o-in { from { opacity: 0; transform: scale(.85); } to { opacity: 1; transform: scale(1); } }
-@keyframes m-o-sweep {
-  0% { opacity: 0; transform: translateX(560px) scale(1.12); filter: drop-shadow(0 0 22px rgba(0, 225, 255, .75)); }
-  8% { opacity: 1; }
-  78% { filter: drop-shadow(0 0 18px rgba(0, 225, 255, .55)); }
-  100% { opacity: 1; transform: translateX(0) scale(1); filter: drop-shadow(0 0 16px rgba(0, 225, 255, .5)); }
-}
-@keyframes m-reveal {
-  0% { transform: translateX(551px) scale(1.12); }
-  100% { transform: translateX(-.5px) scale(1); }
-}
+@keyframes m-o-sweep { from { transform: translateX(0); } to { transform: translateX(-431px); } }
+@keyframes m-o-return { from { transform: translateX(-431px); } to { transform: translateX(0); } }
+@keyframes m-reveal { from { transform: translateX(431px); } to { transform: translateX(0); } }
+@keyframes m-reveal-return { from { transform: translateX(0); } to { transform: translateX(431px); } }
 @keyframes intro-aura { from { opacity: .35; transform: scale(.92); } to { opacity: 1; transform: scale(1.06); } }
 @keyframes wordmark-in { from { opacity: 0; letter-spacing: .5em; } to { opacity: 1; letter-spacing: .34em; } }
 @keyframes intro-out { to { opacity: 0; visibility: hidden; } }
@@ -195,32 +191,53 @@ h1 em, h2 em { color: var(--blue); font-style: normal; }
 .catalog-toolbar { margin-bottom: 18px; }
 .catalog-search-wrap { max-width: 520px; }
 #catalog-grid.catalog-loading { min-height: 220px; opacity: 1; pointer-events: none; }
-/* O-logo loader: stretches short → long, then long → short. The mark's ring
-   center is opaque, so nothing behind it shows through. */
+/* Loading uses the same circular O reveal as the intro and reverses in a loop. */
 .catalog-loading-indicator {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   grid-column: 1 / -1;
-  width: 54px;
-  height: 54px;
   margin: 24px auto;
-  background:
-    radial-gradient(circle at 40.55% 40%, var(--ink) 0 13.1px, transparent 13.6px),
-    url("assets/ovara-plus-mark.svg") center / contain no-repeat;
-  animation: load-o-pulse 1.6s ease-in-out infinite;
+  color: #aab9d6;
+  gap: 7px;
 }
-#catalog-grid.catalog-loading .catalog-loading-indicator { margin: 82px auto; }
+.loading-morph { display: block; width: min(180px, 70vw); height: auto; overflow: visible; filter: drop-shadow(0 0 16px rgba(0, 128, 255, .18)); }
+.loading-morph .m-short-move { animation: loading-short-shift 3.2s ease-in-out infinite; }
+.loading-morph .m-o { animation: loading-o-sweep 3.2s ease-in-out infinite; }
+.loading-morph .m-reveal-frontier { animation: loading-reveal 3.2s ease-in-out infinite; }
+.loading-morph .m-line { animation: loading-line 3.2s ease-in-out infinite; }
+@keyframes loading-short-shift {
+  0% { transform: translateX(226px); }
+  20%, 80% { transform: translateX(431px); }
+  100% { transform: translateX(226px); }
+}
+@keyframes loading-o-sweep {
+  0%, 20% { transform: translateX(0); }
+  50%, 65% { transform: translateX(-431px); }
+  80%, 100% { transform: translateX(0); }
+}
+@keyframes loading-reveal {
+  0%, 20% { transform: translateX(431px); }
+  50%, 65% { transform: translateX(0); }
+  80%, 100% { transform: translateX(431px); }
+}
+@keyframes loading-line {
+  0%, 20% { transform: translateX(-431px) scaleX(.16); transform-origin: right center; }
+  50%, 65% { transform: translateX(-431px) scaleX(1); transform-origin: right center; }
+  80%, 100% { transform: translateX(-431px) scaleX(.16); transform-origin: right center; }
+}
+#catalog-grid.catalog-loading .catalog-loading-indicator { margin: 74px auto; }
+.loading-progress-track { display: block; width: min(180px, 70vw); height: 3px; overflow: hidden; border-radius: 999px; background: rgba(165, 190, 225, .16); }
+.loading-progress-value { display: block; width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #14fff1, #1683ff); transition: width .2s linear; }
+.loading-progress-label { color: #aab9d6; font-size: 10px; font-variant-numeric: tabular-nums; letter-spacing: .04em; }
 .catalog-loading-indicator.compact {
-  width: 24px;
-  height: 24px;
-  margin: 0;
-  background:
-    radial-gradient(circle at 40.55% 40%, var(--ink) 0 5.8px, transparent 6.1px),
-    url("assets/ovara-plus-mark.svg") center / contain no-repeat;
+  width: 92px;
+  margin: 0 0 0 10px;
+  gap: 2px;
 }
-@keyframes load-o-pulse {
-  0%, 100% { transform: scaleX(.55); opacity: .65; }
-  50% { transform: scaleX(1.15); opacity: 1; }
-}
+.catalog-loading-indicator.compact .loading-morph,
+.catalog-loading-indicator.compact .loading-progress-track { width: 92px; }
+.catalog-loading-indicator.compact .loading-progress-label { font-size: 8px; }
 #catalog-grid { position: relative; }
 .mylist-rows { display: grid; gap: 18px; margin: 0 0 26px; }
 .mylist-rows.hidden { display: none; }
@@ -504,11 +521,15 @@ td { padding: 15px 12px; border-top: 1px solid var(--line); color: #c4cdcf; font
 .player-screen:fullscreen iframe { width: 100%; height: 100%; }
 .player-screen video { position: absolute; inset: 0; width: 100%; height: 100%; background: #030405; object-fit: contain; }
 .player-screen iframe { width: 100%; height: 100%; border: 0; }
-/* Embed mode: the iframe carries its own player + ads, so hide Ovara's overlay
-   controls to avoid the player-in-player duplication. */
+/* External sources open separately; do not imply Ovara can control their player. */
 .player-modal.embed-mode .live-player-controls,
 .player-modal.embed-mode #player-seek-zones,
-.player-modal.embed-mode .seek-flash { display: none !important; }
+.player-modal.embed-mode .seek-flash,
+.player-modal.embed-mode .live-player-top { display: none !important; }
+.external-player-notice { position: relative; z-index: 1; max-width: 440px; padding: 28px; color: #aab4b6; text-align: center; line-height: 1.6; }
+.external-player-notice strong { display: block; margin-bottom: 8px; color: #e3ebec; font-size: 19px; }
+.external-player-notice p { margin: 0 0 16px; }
+.external-player-notice a { color: var(--blue-bright); font-weight: 700; }
 .live-player-top { position: absolute; z-index: 2; top: 0; right: 0; left: 0; display: flex; justify-content: space-between; align-items: center; padding: 15px 18px; background: linear-gradient(#000b, transparent); color: #f3f5f5; font-size: 11px; font-weight: 700; letter-spacing: .09em; pointer-events: none; }
 .live-badge, .live-go-live { display: inline-flex; align-items: center; gap: 7px; }
 .live-badge { padding: 6px 9px; border-radius: 2px; background: #d82936; }
@@ -523,6 +544,7 @@ td { padding: 15px 12px; border-top: 1px solid var(--line); color: #c4cdcf; font
 .player-seek-row.hidden { display: none; }
 .player-seek { flex: 1; min-width: 0; accent-color: var(--blue-bright); cursor: pointer; }
 .player-time { flex: 0 0 auto; color: #d7e0e2; font-size: 11px; font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.player-caption-select { max-width: 135px; min-height: 32px; padding: 4px 7px; border: 1px solid #ffffff50; border-radius: 3px; background: #101719e8; color: #fff; font-size: 11px; }
 .vod-badge { padding: 6px 9px; border-radius: 2px; background: #1f6f8b; letter-spacing: .08em; }
 .vod-badge i { display: none; }
 .live-control, .live-go-live { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 36px; padding: 0 8px; border: 0; border-radius: 2px; background: transparent; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; position: relative; z-index: 6; }

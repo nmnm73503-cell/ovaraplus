@@ -21,6 +21,7 @@ import traceback
 from contextlib import closing
 import urllib.error
 import urllib.request
+import html as html_module
 import ssl
 import ipaddress
 from decimal import Decimal, InvalidOperation
@@ -44,7 +45,7 @@ import pricing
 import playback_sessions
 import i18n as ui_i18n
 import famous_search
-import vidsrc_sh
+import vidsrc_sh  # kept: tests and future direct-server fallback reference it
 import radio_browser
 import playlist_refresh
 
@@ -154,7 +155,7 @@ PLANS = pricing.SUBSCRIPTION_PLANS
 ALLOWED_EMBED_HOSTS = {
     host.strip().lower()
     for host in os.environ.get(
-        "OVARA_EMBED_HOSTS", "player.example.com,vidsrc.to,vidfast.vc,www.2embed.cc,vidlink.pro"
+        "OVARA_EMBED_HOSTS", "player.example.com,vidsrc.to,vidsrc.sh,vidfast.vc,www.2embed.cc,vidlink.pro"
     ).split(",")
     if host.strip()
 }
@@ -3387,6 +3388,11 @@ def fetch_catalog_page(
     elif content_type:
         clauses.append("content_type = ?")
         params.append(content_type)
+    if not admin and (radio_only or live_tv_only or content_type == "live"):
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM live_probe AS probe "
+            "WHERE probe.id = content.id AND probe.status = 'bad')"
+        )
     if query:
         cleaned = query.replace("%", "").replace("_", "").strip()
         tokens = [t for t in re.split(r"\s+", cleaned) if t][:6]
@@ -3402,7 +3408,7 @@ def fetch_catalog_page(
             params.extend([phrase, phrase])
     if country and country not in ("All countries", "", "All") and not query:
         if country == "Unassigned":
-            clauses.append("(country IS NULL OR country = '')")
+            clauses.append("LOWER(TRIM(COALESCE(country, ''))) IN ('', 'unassigned')")
         else:
             clauses.append("country = ?")
             params.append(country)
@@ -3437,7 +3443,11 @@ def fetch_catalog_page(
         order_sql = "content_type, country, title"
     prefer = normalize_country(prefer_country) if prefer_country else ""
     if prefer and prefer not in ("All countries", "All") and (live_tv_only or radio_only):
-        order_sql = "CASE WHEN country = ? THEN 0 WHEN country IS NULL OR country = '' THEN 2 ELSE 1 END, country, title"
+        order_sql = (
+            "CASE WHEN country = ? THEN 0 "
+            "WHEN LOWER(TRIM(COALESCE(country, ''))) IN ('', 'unassigned') THEN 2 "
+            "ELSE 1 END, country, title"
+        )
         order_params = [prefer]
     if query:
         # Search always returns the five most accurate, most famous matches and
@@ -3516,6 +3526,11 @@ def catalog_facets(db, section, admin=False):
     elif content_type:
         clauses.append("content_type = ?")
         params.append(content_type)
+    if not admin and (radio_only or live_tv_only or content_type == "live"):
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM live_probe AS probe "
+            "WHERE probe.id = content.id AND probe.status = 'bad')"
+        )
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     if content_type == "movie" and not radio_only and not live_tv_only:
         categories = list(MOVIE_GENRE_FILTERS)
@@ -3535,16 +3550,16 @@ def catalog_facets(db, section, admin=False):
         raw_countries = [
             row[0] or "Unassigned"
             for row in db.execute(
-                f"SELECT DISTINCT country FROM content{where} ORDER BY country",
+                f"SELECT DISTINCT NULLIF(TRIM(country), '') FROM content{where} ORDER BY 1",
                 params,
             )
         ]
         countries = []
         seen = set()
         for raw in raw_countries:
-            label = "Unassigned" if not raw or raw == "Unassigned" else normalize_country(raw)
-            if label not in seen:
-                seen.add(label)
+            label = "Unassigned" if not raw or raw.strip().casefold() == "unassigned" else normalize_country(raw)
+            if label.casefold() not in seen:
+                seen.add(label.casefold())
                 countries.append(label)
     return {"categories": categories, "countries": countries}
 
@@ -4663,6 +4678,508 @@ def sniff_media_kind(url, headers):
     return "hls"
 
 
+def strip_embed_ad_loaders(html):
+    """Remove known pop-under / tab-up loader scripts from embed HTML.
+
+    The Adcash-style loaders (gt.calmerfunli.click et al.) open the
+    AliExpress/VPN tab-up ads on user click. Stripping their <script> tags
+    before the page is served kills the pop at the source; the aclib stub in
+    the ad-killer JS catches any loader that still loads.
+    """
+    loader_pattern = re.compile(
+        r'<script[^>]*\b(?:src|data-src)\s*=\s*["\'][^"\']*'
+        r"(?:calmerfunli|createlouisville|tagivi\.com|adcash|aclib|propellerads|"
+        r"propellerclick|popads|popcash|hilltopads|clickadu|exoclick|adsterra|"
+        r"onclckds|highperformanceformat|stpd\.cloud|adligature|loftmoney|"
+        r"monetag|zeropark|bidgear|galaksion|ad-maven|mgid|trafficjunky|"
+        r"juicyads|trafficstars|etology|luckyads|coinzilla|a-ads|bitmedia)"
+        r'[^"\']*["\'][^>]*>\s*</script\s*>',
+        re.I,
+    )
+    html = loader_pattern.sub("", html)
+    # Inline Adcash/Popcash init snippets: aclib.runPop(...) and friends.
+    inline_pattern = re.compile(
+        r"<script(?![^>]*\bsrc\s*=)[^>]*>(?:(?!</script>).)*?"
+        r"(?:aclib|runPop|Adcash|adcash|popunder|Popunder)(?:(?!</script>).)*?"
+        r"</script\s*>",
+        re.I | re.S,
+    )
+    html = inline_pattern.sub("", html)
+    # disable-devtool.js (vidsrc.sh / player pool hosts): its Performance
+    # detector false-positives in automated and slow browsers and its kill()
+    # handler then location.replace("about:blank")s the frame — the player
+    # vanishes mid-load. It also relays VS_DEVTOOLS messages that make the
+    # PARENT frame kill itself. Strip the loader tags and the inline init
+    # blocks entirely; nothing on these pages needs devtool blocking.
+    ddt_tag_pattern = re.compile(
+        r'<script[^>]*\bsrc\s*=\s*["\'][^"\']*disable-devtool[^"\']*["\'][^>]*>\s*</script\s*>',
+        re.I,
+    )
+    html = ddt_tag_pattern.sub("", html)
+    ddt_init_pattern = re.compile(
+        r"<script(?![^>]*\bsrc\s*=)[^>]*>(?:(?!</script>).)*?"
+        r"DisableDevtool\s*\((?:(?!</script>).)*?</script\s*>",
+        re.I | re.S,
+    )
+    return ddt_init_pattern.sub("", html)
+
+
+def inject_embed_ad_block(html, embed_url):
+    """Rewrite an embed host's HTML so its ad layer never renders.
+
+    The player itself stays: we only neutralise the pieces that draw overlays,
+    popups and redirect interstitials. Injected before the host's own scripts:
+      - <base href> so relative player assets keep loading from the host,
+      - CSS that pins the real player above every ad layer and hides the
+        known overlay containers,
+      - a stub script that defuses common ad SDKs and popup/redirect calls
+        before the host's code runs.
+    """
+    parsed = urlparse(embed_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    base_tag = f'<base href="{origin}/">' if origin else ""
+    external_link_rule = (
+        f'  a[target="_blank"][href*="http"]:not([href*="{origin}"]) {{ display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }}\n'
+        if origin
+        else ""
+    )
+    ad_killer_css = f"""
+<style id="ovara-ad-killer">
+  /* Known overlay/ad containers across the embed hosts we serve. */
+  [class*="ad-"], [class*="-ad"], [class*="ads-"], [class*="-ads"],
+  [class*="advert"], [class*="Ad-"], [id*="ad-"], [id*="-ad"], [id*="ads"],
+  [id*="advert"], [class*="overlay"], [class*="popup"], [class*="banner"],
+  [class*="interstitial"], [class*="vast"], [class*="vpaid"], [class*="ima-"],
+  iframe[src*="doubleclick"], iframe[src*="googlesyndication"],
+  iframe[src*="googletagmanager"], iframe[src*="adserve"], iframe[src*="/ads/"],
+  iframe[src*="propellerads"], iframe[src*="popads"], iframe[src*="adcash"],
+  iframe[src*="hilltopads"], iframe[src*="clickadu"], iframe[src*="exoclick"],
+{external_link_rule}  /* The real player always wins the stacking war. */
+  video, [class*="player"], [id*="player"], [class*="jw-"], [class*="video-js"] {{ z-index: 2147483646 !important; }}
+  body {{ overflow: hidden !important; }}
+</style>"""
+    ad_killer_js = """
+<script id="ovara-ad-stub">
+(function () {
+  "use strict";
+  var EMBED_ORIGIN = "__OVARA_EMBED_ORIGIN__";
+  var noop = function () { return {}; };
+  // Ad SDK stubs: hosts probe for these before calling them; a stubbed
+  // global makes their init paths succeed silently without network calls.
+  window.googletag = window.googletag || { cmd: [], defineSlot: noop, display: noop, pubads: function () { return { addEventListener: noop, setTargeting: noop, enableSingleRequest: noop, enableServices: noop, refresh: noop, definePassback: noop }; }, cmd: window.googletag && window.googletag.cmd || [] };
+  window.googletag.cmd = window.googletag.cmd || [];
+  window.googletag.cmd.push = window.googletag.cmd.push || function (fn) { try { fn(); } catch (e) {} };
+  window.adsbygoogle = window.adsbygoogle || { push: noop, loaded: true };
+  window.pbjs = window.pbjs || { que: [], addAdUnits: noop, requestBids: noop, setConfig: noop, getHighestCpmBids: function () { return []; }, cmd: [] };
+  window.pbjs.que = window.pbjs.que || [];
+  // Adcash / Popcash pop-under SDK: hosts call aclib.runPop(zoneId) to arm
+  // the tab-up ad. A stubbed global makes the call a silent no-op.
+  window.aclib = window.aclib || {};
+  window.aclib.runPop = noop;
+  window.aclib.runBanner = noop;
+  window.aclib.runInterstitial = noop;
+  window.aclib.runInPagePush = noop;
+  window.aclib.runAutoTag = noop;
+  window.Adcash = window.Adcash || {};
+  window.Adcash.runPop = noop;
+  // Popups and tab-unders die here.
+  window.open = function () { return null; };
+  // disable-devtool.js (vidsrc.sh / stellarconductornexus anti-tamper) runs a
+  // console.table-vs-console.log timing probe whose Performance detector
+  // false-positives in automated and slow browsers, and its kill() handler
+  // then location.replace("about:blank")s the whole frame — the player
+  // vanishes mid-load. Neuter it before the host script runs: a no-op
+  // DisableDevtool global makes the host's `if (!window.DisableDevtool)
+  // return;` guard bail out, so no detector loop ever starts.
+  window.DisableDevtool = function () {};
+  // Same-origin fetch relay: the injected <base href> points at the embed
+  // host, so the player's relative fetch()/XHR calls resolve cross-origin
+  // and die on CORS (the host sends no ACAO header). Wrap fetch and
+  // XMLHttpRequest.open to route those calls through our own /api/embedproxy
+  // relay, which fetches the same URL server-side. Their player code stays
+  // untouched.
+  try {
+    var EMBED_ORIGIN = "__OVARA_EMBED_ORIGIN__";
+    // Absolute same-origin prefix: the injected <base href> points at the
+    // embed host, so a relative proxy path would resolve against the HOST
+    // (CORS death). Anchoring to location.origin keeps the relay same-origin.
+    var PROXY_PREFIX = window.location.origin + "/api/embedproxy?url=";
+    var relay = function (raw) {
+      try {
+        var abs = new URL(String(raw), EMBED_ORIGIN).href;
+        if (abs.indexOf(EMBED_ORIGIN) === 0 && abs.indexOf(PROXY_PREFIX) !== 0) {
+          return PROXY_PREFIX + encodeURIComponent(abs);
+        }
+      } catch (e) {}
+      return raw;
+    };
+    // Route every iframe src assignment through the proxy at the setter
+    // level: the stellar player builds #player_frame in JS with a bare host
+    // URL, and a post-hoc attribute rewrite loses the race against the
+    // navigation the assignment already started.
+    try {
+      var frameProto = Object.getPrototypeOf(document.createElement("iframe"));
+      var srcDesc = Object.getOwnPropertyDescriptor(frameProto, "src");
+      if (srcDesc && srcDesc.set) {
+        Object.defineProperty(frameProto, "src", {
+          get: srcDesc.get,
+          set: function (v) { srcDesc.set.call(this, relay(v)); },
+          configurable: true,
+        });
+      }
+    } catch (e) {}
+    if (window.fetch && !window.fetch.__ovaraRelay) {
+      var realFetch = window.fetch.bind(window);
+      var wrappedFetch = function (input, init) {
+        try {
+          if (typeof input === "string") input = relay(input);
+          else if (input && input.url) input = new URL(relay(input.url), EMBED_ORIGIN);
+        } catch (e) {}
+        return realFetch(input, init);
+      };
+      wrappedFetch.__ovaraRelay = true;
+      window.fetch = wrappedFetch;
+    }
+    if (window.XMLHttpRequest && !window.XMLHttpRequest.prototype.__ovaraRelay) {
+      var realOpen = window.XMLHttpRequest.prototype.open;
+      window.XMLHttpRequest.prototype.open = function (method, url) {
+        try { url = relay(url); } catch (e) {}
+        return realOpen.apply(this, [method, url].concat([].slice.call(arguments, 2)));
+      };
+      window.XMLHttpRequest.prototype.__ovaraRelay = true;
+    }
+  } catch (e) {}
+  try {
+    var realAssign = window.location.assign.bind(window.location);
+    var realReplace = window.location.replace.bind(window.location);
+    var internal = function (url) {
+      var target = String(url || "");
+      return target.indexOf(window.location.origin) === 0 || target.charAt(0) === "/" || target.charAt(0) === "#";
+    };
+    window.location.assign = function (url) { if (internal(url)) realAssign(url); };
+    window.location.replace = function (url) { if (internal(url)) realReplace(url); };
+    // Frame-busting: player pages do window.top.location = playerUrl (a
+    // cross-origin write that escapes our proxy and re-arms the host's
+    // anti-tamper scripts on the top window). Block external navigations
+    // through the href setter too.
+    try {
+      var locProto = Object.getPrototypeOf(window.location);
+      var hrefDesc = Object.getOwnPropertyDescriptor(locProto, "href");
+      if (hrefDesc && hrefDesc.set) {
+        Object.defineProperty(locProto, "href", {
+          get: hrefDesc.get,
+          set: function (url) { if (internal(url)) hrefDesc.set.call(window.location, url); },
+          configurable: true,
+        });
+      }
+    } catch (e) {}
+  } catch (e) {}
+  // Click-jacking overlays that cover the player: any full-size transparent
+  // element injected above the video gets pointer-events stripped.
+  function sweep() {
+    try {
+      var nodes = document.body ? document.body.querySelectorAll("div, a, ins") : [];
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (node.querySelector && (node.querySelector("video") || node.querySelector("iframe"))) continue;
+        if (node.matches && node.matches("[class*='player'], [id*='player'], .jwplayer, .video-js")) continue;
+        var style = window.getComputedStyle(node);
+        if (style.position === "fixed" || style.position === "absolute") {
+          var rect = node.getBoundingClientRect();
+          if (rect.width > window.innerWidth * 0.6 && rect.height > window.innerHeight * 0.6) {
+            node.style.setProperty("pointer-events", "none", "important");
+            node.style.setProperty("z-index", "0", "important");
+          }
+        }
+      }
+    } catch (e) {}
+  }
+  // Corner promo widgets (gift icons, notification bubbles, floating X
+  // buttons): small fixed/absolute boxes pinned to a viewport corner that
+  // are not part of the player chrome. Remove them outright.
+  function cornerSweep() {
+    try {
+      if (!document.body) return;
+      var nodes = document.body.querySelectorAll("div, a, img, button, span");
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node.parentNode) continue;
+        if (node.querySelector && node.querySelector("video")) continue;
+        if (node.closest && node.closest("[class*='player'], [id*='player'], .jwplayer, .video-js")) continue;
+        var style = window.getComputedStyle(node);
+        if (style.position !== "fixed" && style.position !== "absolute") continue;
+        var rect = node.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0 || rect.width > 220 || rect.height > 220) continue;
+        var nearCorner = (rect.right > window.innerWidth - 260 || rect.left < 260) &&
+          (rect.bottom > window.innerHeight - 260 || rect.top < 260);
+        if (!nearCorner) continue;
+        var interactive = node.tagName === "BUTTON" || node.tagName === "A" || node.tagName === "IMG" ||
+          (node.getAttribute && node.getAttribute("role") === "button") ||
+          (style.cursor === "pointer");
+        var hasMedia = node.querySelector && node.querySelector("video, iframe:not([src*='ad']), canvas");
+        if (interactive && !hasMedia) {
+          node.parentNode.removeChild(node);
+        }
+      }
+    } catch (e) {}
+  }
+  // Fake notification / "premium account" popups: small floating boxes with
+  // Accept/Cancel/Allow style action links, anywhere on screen. These are
+  // ad-funnel toasts, not player UI, so they get removed on sight.
+  function popupSweep() {
+    try {
+      if (!document.body) return;
+      var nodes = document.body.querySelectorAll("div, aside, section");
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node.parentNode) continue;
+        if (node.querySelector && node.querySelector("video")) continue;
+        if (node.closest && node.closest("[class*='player'], [id*='player'], .jwplayer, .video-js")) continue;
+        var style = window.getComputedStyle(node);
+        if (style.position !== "fixed" && style.position !== "absolute") continue;
+        var rect = node.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0 || rect.width > window.innerWidth * 0.9 || rect.height > window.innerHeight * 0.8) continue;
+        var hasMedia = node.querySelector && node.querySelector("video, iframe, canvas");
+        if (hasMedia) continue;
+        var links = node.querySelectorAll("a, button");
+        var actions = 0;
+        for (var j = 0; j < links.length; j++) {
+          var text = (links[j].textContent || "").trim().toLowerCase();
+          if (/^(accept|cancel|allow|ok|got it|continue|proceed|subscribe|enable|enable notifications|allow notifications|later|close|dismiss|x)$/.test(text)) actions++;
+        }
+        var cls = ((node.className && String(node.className)) || "") + " " + (node.id || "");
+        var looksNotification = /notif|push-|swal|toast|popup|dialog|promo|offer|subscribe/i.test(cls);
+        if (actions >= 1 || (looksNotification && node.textContent.length < 500)) {
+          node.parentNode.removeChild(node);
+        }
+      }
+    } catch (e) {}
+  }
+  // Known ad-network / affiliate widgets by brand: AliExpress gift promos,
+  // VPN banners, shopping widgets. Match by class/id/text signature and
+  // remove the whole widget regardless of position or size.
+  var AD_BRANDS = /aliexpress|alibaba|shein|temu|wish|nordvpn|surfshark|expressvpn|cyberghost|mcafee|adguard|gift|present|reward|bonus|cashback|coupon|deal/i;
+  function brandSweep() {
+    try {
+      if (!document.body) return;
+      var nodes = document.body.querySelectorAll("div, a, iframe, img, section, aside");
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node.parentNode) continue;
+        if (node.querySelector && node.querySelector("video")) continue;
+        if (node.closest && node.closest("[class*='player'], [id*='player'], .jwplayer, .video-js")) continue;
+        var cls = ((node.className && String(node.className)) || "") + " " + (node.id || "");
+        var src = node.getAttribute && (node.getAttribute("src") || node.getAttribute("href")) || "";
+        var text = node.tagName === "IFRAME" || node.tagName === "IMG" ? "" : (node.textContent || "").slice(0, 300);
+        if (!AD_BRANDS.test(cls + " " + src + " " + text)) continue;
+        var rect = node.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        if (node.querySelector && node.querySelector("video")) continue;
+        node.parentNode.removeChild(node);
+      }
+    } catch (e) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", sweep);
+    document.addEventListener("DOMContentLoaded", cornerSweep);
+    document.addEventListener("DOMContentLoaded", popupSweep);
+    document.addEventListener("DOMContentLoaded", brandSweep);
+  } else {
+    sweep();
+    cornerSweep();
+    popupSweep();
+    brandSweep();
+  }
+  window.setInterval(sweep, 1500);
+  window.setInterval(cornerSweep, 1200);
+  window.setInterval(popupSweep, 1200);
+  window.setInterval(brandSweep, 1200);
+  if (window.MutationObserver) {
+    try {
+      var observer = new MutationObserver(function () { cornerSweep(); popupSweep(); brandSweep(); iframeRelay(); });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+  // Dynamically created iframes (the stellar player builds #player_frame in
+  // JS with a bare host URL) must also load through our proxy, or they run
+  // unstubbed anti-tamper scripts and frame-bust the top window.
+  function iframeRelay() {
+    try {
+      var frames = document.querySelectorAll("iframe[src]");
+      for (var i = 0; i < frames.length; i++) {
+        var fr = frames[i];
+        var src = fr.getAttribute("src") || "";
+        if (!src || src.indexOf(PROXY_PREFIX) === 0 || src.indexOf("/api/embed") === 0) continue;
+        var abs = new URL(src, EMBED_ORIGIN).href;
+        if (abs.indexOf(EMBED_ORIGIN) !== 0) continue;
+        fr.setAttribute("src", PROXY_PREFIX + encodeURIComponent(abs));
+      }
+    } catch (e) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", iframeRelay);
+  } else {
+    iframeRelay();
+  }
+  window.setInterval(iframeRelay, 1000);
+})();
+</script>"""
+    ad_killer_js = ad_killer_js.replace("__OVARA_EMBED_ORIGIN__", origin)
+    head_match = re.search(r"<head[^>]*>", html, re.I)
+    if head_match:
+        position = head_match.end()
+        return html[:position] + base_tag + ad_killer_css + ad_killer_js + html[position:]
+    html_match = re.search(r"<html[^>]*>", html, re.I)
+    if html_match:
+        position = html_match.end()
+        return html[:position] + "<head>" + base_tag + ad_killer_css + ad_killer_js + "</head>" + html[position:]
+    return base_tag + ad_killer_css + ad_killer_js + html
+
+
+EMBED_FRAME_CACHE = {}
+EMBED_FRAME_CACHE_TTL = 120.0
+EMBED_FRAME_LOCK = None
+
+# vidsrc.sh's vs_src.php hands the player iframe a URL on a rotating pool of
+# custom domains (stellarconductornexus.com, alpinecampingjournal.space, ...).
+# Those hosts are not in ALLOWED_EMBED_HOSTS, so the player frame could not be
+# proxied and its own disable-devtool.js killed the frame with
+# location.replace("about:blank") in automated/slow browsers. Hosts seen in
+# relayed vs_src.php responses are remembered here for a TTL and accepted by
+# the embedframe/embedproxy routes, keeping the proxy closed to strangers.
+DYNAMIC_EMBED_HOSTS = {}
+DYNAMIC_EMBED_HOST_TTL = 3600.0
+DYNAMIC_EMBED_HOST_LOCK = None
+_VS_SRC_HOST = "vidsrc.sh"
+
+# The proxied player page's <base href> points at the embed host, but the
+# browser still resolves some root-relative asset URLs against OUR origin
+# (the page is served from /api/embedproxy). Those hit serve_static and 404
+# with JSON, which strict MIME checking rejects — the player's JS/CSS never
+# loads and the video stays black. Remember the most recent embed origin so
+# the static fallback can relay those asset paths from the real host.
+_LAST_EMBED_ORIGIN = {"url": "", "ts": 0.0}
+_LAST_EMBED_ORIGIN_TTL = 600.0
+_EMBED_ASSET_PREFIXES = ("/embed/", "/vs_captcha/", "/assets/", "/staticp/")
+
+
+def _dynamic_host_lock():
+    global DYNAMIC_EMBED_HOST_LOCK
+    if DYNAMIC_EMBED_HOST_LOCK is None:
+        import threading
+        DYNAMIC_EMBED_HOST_LOCK = threading.Lock()
+    return DYNAMIC_EMBED_HOST_LOCK
+
+
+def remember_dynamic_embed_host(url):
+    """Record a host returned by a relayed vs_src.php response."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme in ("http", "https") and host and host != _VS_SRC_HOST:
+            with _dynamic_host_lock():
+                DYNAMIC_EMBED_HOSTS[host] = time.time() + DYNAMIC_EMBED_HOST_TTL
+    except Exception:
+        pass
+
+
+def host_allowed_for_embed(host):
+    """Allowlist check including dynamically learned player-pool hosts."""
+    host = (host or "").lower()
+    if host in ALLOWED_EMBED_HOSTS:
+        return True
+    now = time.time()
+    with _dynamic_host_lock():
+        expires = DYNAMIC_EMBED_HOSTS.get(host)
+        if expires is None:
+            return False
+        if expires < now:
+            del DYNAMIC_EMBED_HOSTS[host]
+            return False
+    return True
+
+
+def remember_last_embed_origin(url):
+    """Record the most recent embed origin for asset-path relaying."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            with _dynamic_host_lock():
+                _LAST_EMBED_ORIGIN["url"] = f"{parsed.scheme}://{parsed.netloc}"
+                _LAST_EMBED_ORIGIN["ts"] = time.time()
+    except Exception:
+        pass
+
+
+def last_embed_origin():
+    with _dynamic_host_lock():
+        entry = dict(_LAST_EMBED_ORIGIN)
+    if entry["url"] and time.time() - entry["ts"] < _LAST_EMBED_ORIGIN_TTL:
+        return entry["url"]
+    return ""
+
+
+def _embed_frame_lock():
+    global EMBED_FRAME_LOCK
+    if EMBED_FRAME_LOCK is None:
+        import threading
+
+        EMBED_FRAME_LOCK = threading.Lock()
+    return EMBED_FRAME_LOCK
+
+
+def fetch_embed_frame(url):
+    """Fetch an embed page's HTML, falling back to a redirect stub.
+
+    Returns (html, final_url). When the host blocks server-side fetches the
+    stub makes the iframe follow the real URL client-side, so playback still
+    works — just without the injected ad-killer.
+    """
+    now = time.time()
+    with _embed_frame_lock():
+        cached = EMBED_FRAME_CACHE.get(url)
+        if cached and now - cached["ts"] < EMBED_FRAME_CACHE_TTL:
+            return cached["value"]
+    command = [
+        "curl", "-k", "-L", "-sS", "--max-time", "12", "-o", "-",
+        "-w", "\nOVARA_FINAL_URL:%{url_effective}\nOVARA_STATUS:%{http_code}",
+        "-H", "User-Agent: " + DEFAULT_USER_AGENT,
+        "-H", "Accept: text/html,application/xhtml+xml",
+        "-H", "Accept-Language: en-US,en;q=0.9",
+        "-H", "Referer: https://vidsrc.sh/",
+        url,
+    ]
+    process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    marker = b"\nOVARA_FINAL_URL:"
+
+    def _proxied_stub(target):
+        # Keep the fallback INSIDE our proxy: a direct meta-refresh would
+        # escape the ad-killer and re-arm the host's anti-tamper scripts.
+        proxied = "/api/embedframe?url=" + quote(target, safe="")
+        return (
+            '<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url='
+            + html_module.escape(proxied, quote=True) + '"></head><body></body></html>'
+        )
+
+    if marker not in process.stdout:
+        return _proxied_stub(url), url
+    body, metadata = process.stdout.rsplit(marker, 1)
+    lines = metadata.decode("utf-8", errors="replace").splitlines()
+    final_url = lines[0].strip() if lines else url
+    status_line = lines[1].strip() if len(lines) > 1 else ""
+    try:
+        status = int(status_line.split(":", 1)[1])
+    except (IndexError, ValueError):
+        status = 0
+    if not (200 <= status < 400) or not body.strip():
+        return _proxied_stub(url), url
+    html_text = body.decode("utf-8", errors="replace")
+    value = (html_text, final_url)
+    with _embed_frame_lock():
+        EMBED_FRAME_CACHE[url] = {"ts": now, "value": value}
+    return value
+
+
 def register_playback_server(name, url, headers):
     if is_dash_url(url):
         return register_dash_server(name, url, headers)
@@ -4707,7 +5224,34 @@ def resolve_saved_playback_servers(saved_servers):
         ):
             continue
         name = f"Server {index + 1}"
-        servers.append(register_playback_server(name, source_url, server_playback_headers(server)))
+        playable = register_playback_server(name, source_url, server_playback_headers(server))
+        subtitle_rows = server.get("subtitles") or server.get("captions") or []
+        if isinstance(subtitle_rows, list):
+            subtitles = []
+            for subtitle in subtitle_rows:
+                row = {"url": subtitle} if isinstance(subtitle, str) else subtitle
+                if not isinstance(row, dict):
+                    continue
+                subtitle_url = str(row.get("url") or row.get("src") or "").strip()
+                parsed_subtitle = urlparse(subtitle_url)
+                subtitle_format = str(row.get("format") or "").lower()
+                if (
+                    parsed_subtitle.scheme not in ("http", "https")
+                    or not parsed_subtitle.hostname
+                    or parsed_subtitle.username
+                    or parsed_subtitle.password
+                    or (subtitle_format != "vtt" and not parsed_subtitle.path.lower().endswith(".vtt"))
+                ):
+                    continue
+                subtitles.append({
+                    "url": subtitle_url[:4096],
+                    "format": "vtt",
+                    "label": str(row.get("label") or row.get("language") or "Captions")[:80],
+                    "language": str(row.get("language") or row.get("srclang") or "und")[:35],
+                })
+            if subtitles:
+                playable["subtitles"] = subtitles
+        servers.append(playable)
     return renumber_playback_servers(servers)
 
 
@@ -4764,7 +5308,7 @@ def strip_jpeg_prepended_bytes(target, body):
     """
     if b"\x47" not in body[:4096]:
         return body
-    match = re.search(r"/staticp/([0-9a-f]{32})/[0-9a-z]+/[A-Za-z0-9_]+-([0-9a-f]+)\.", str(target))
+    match = re.search(r"/staticp/([0-9a-f]{32})/[0-9a-z]+/[A-Za-z0-9_\-]+-([0-9a-f]+)\.", str(target))
     if not match:
         return body
     code, hex_length = match.group(1), match.group(2)
@@ -5292,14 +5836,50 @@ class OvaraHandler(BaseHTTPRequestHandler):
         # Every response gets these, including errors and static files, so a
         # single missed route cannot leak a referrer or allow framing.
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        if getattr(self, "framable_response", False):
+            # Embed-proxy pages are meant to be framed by our own origin, so
+            # the blanket DENY / frame-ancestors 'none' would break playback.
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            embed_origin = getattr(self, "embed_frame_origin", "")
+            if embed_origin:
+                # The injected <base href> points at the embed host, so the
+                # page's relative scripts/styles/fetches resolve there. The
+                # default CSP (base-uri 'self', connect-src 'self') would
+                # block both — the base tag gets dropped and the player's
+                # stream-resolution call 404s against our origin, leaving a
+                # black frame. Allow the embed host explicitly instead.
+                embed_csp = CSP_POLICY.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+                embed_csp = embed_csp.replace("base-uri 'self'", f"base-uri 'self' {embed_origin}")
+                embed_csp = embed_csp.replace("connect-src 'self'", f"connect-src 'self' {embed_origin} https:")
+                # The vidsrc player chain resolves metadata from sibling hosts
+                # (data.vidsrc.sh) and stream manifests from the rotating pool
+                # hosts — all https. connect-src must allow https broadly or
+                # the metaApi fetch dies and the player never builds.
+                embed_csp = embed_csp.replace("worker-src 'self' blob:", "worker-src 'self' blob: https:")
+                # Embed pages ship their own inline bootstrap scripts (player
+                # loader, ad-killer wrapper) and inline styles. Without
+                # 'unsafe-inline' the browser silently drops them and the
+                # player never resolves its stream — black frame forever.
+                embed_csp = embed_csp.replace("script-src 'self'", f"script-src 'self' 'unsafe-inline' {embed_origin} https:")
+                embed_csp = embed_csp.replace("style-src 'self'", f"style-src 'self' 'unsafe-inline' {embed_origin} https:")
+                embed_csp = embed_csp.replace("img-src 'self' data:", f"img-src 'self' data: {embed_origin} https:")
+                embed_csp = embed_csp.replace("font-src 'self'", f"font-src 'self' {embed_origin} https:")
+                embed_csp = embed_csp.replace("media-src 'self' blob:", f"media-src 'self' blob: {embed_origin} https:")
+                self.send_header("Content-Security-Policy", embed_csp)
+            else:
+                self.send_header(
+                    "Content-Security-Policy",
+                    CSP_POLICY.replace("frame-ancestors 'none'", "frame-ancestors 'self'"),
+                )
+        else:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", CSP_POLICY)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), camera=(), microphone=(), payment=(), usb=()")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
             self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-        self.send_header("Content-Security-Policy", CSP_POLICY)
 
     def log_message(self, fmt, *args):
         message = fmt % args
@@ -5341,6 +5921,42 @@ class OvaraHandler(BaseHTTPRequestHandler):
         if any(host == suffix.lstrip(".") or host.endswith(suffix) for suffix in ALLOWED_WEB_ORIGIN_SUFFIXES):
             return origin
         return None
+
+    def rewrite_nested_embed_iframes(self, html, embed_url):
+        """Route nested embed iframes through /api/embedframe.
+
+        The vidsrc.to wrapper iframes vidsrc.sh, which carries its own Adcash
+        pop loader. That inner frame loads cross-origin and never sees our
+        injection — unless its src is rewritten to our proxy, which fetches the
+        inner page, strips its ad loaders and injects the ad-killer too.
+
+        The proxied src is absolute (scheme + Host header) because the injected
+        <base href> points at the embed host: a relative /api/... path would
+        resolve against vidsrc.to and 404.
+        """
+        parsed = urlparse(embed_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+        host_header = (self.headers.get("Host") or "").strip()
+        scheme = "https" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else "http"
+        self_origin = f"{scheme}://{host_header}" if host_header else ""
+
+        def _rewrite(match):
+            tag = match.group(0)
+            src_match = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+            if not src_match:
+                return tag
+            src = src_match.group(1)
+            if "/api/embedframe" in src:
+                return tag
+            absolute = urljoin(embed_url or origin, src)
+            nested = urlparse(absolute)
+            host = (nested.hostname or "").lower()
+            if nested.scheme not in ("http", "https") or not host_allowed_for_embed(host):
+                return tag
+            proxied = f"{self_origin}/api/embedframe?url=" + quote(absolute, safe="")
+            return tag[: src_match.start(1)] + proxied + tag[src_match.end(1):]
+
+        return re.sub(r"<iframe\b[^>]*>", _rewrite, html, flags=re.I)
 
     def send_text(self, status, body):
         payload = body.encode("utf-8")
@@ -5583,7 +6199,131 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     except ValueError:
                         height = 0
                     return self.serve_media_transcode(token, source, video_only, track, height)
-        
+
+        if path == "/api/embedframe":
+            self.framable_response = True
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            raw_url = (query.get("url") or [""])[0].strip()
+            if not raw_url:
+                return self.send_json(400, {"error": "Missing embed URL."})
+            try:
+                target = base64.urlsafe_b64decode(raw_url + "=" * (-len(raw_url) % 4)).decode("utf-8")
+            except Exception:
+                target = raw_url
+            target = target.strip()
+            parsed = urlparse(target)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or not host:
+                return self.send_json(400, {"error": "Invalid embed URL."})
+            if not host_allowed_for_embed(host):
+                return self.send_json(403, {"error": "Embed host not allowed."})
+            self.embed_frame_origin = f"{parsed.scheme}://{parsed.netloc}"
+            remember_last_embed_origin(target)
+            html_text, final_url = fetch_embed_frame(target)
+            html_text = strip_embed_ad_loaders(html_text)
+            html_text = self.rewrite_nested_embed_iframes(html_text, final_url)
+            injected = inject_embed_ad_block(html_text, final_url)
+            body = injected.encode("utf-8", errors="replace")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.write_response(body)
+            return
+
+        if path == "/api/embedproxy":
+            # Same-origin relay for embed pages: the injected <base href> makes
+            # the player's relative fetch()/XHR resolve against the embed host,
+            # which sends no CORS headers. The ad-killer JS rewrites those calls
+            # here; this route fetches the URL server-side and streams it back.
+            # Only allowlisted embed hosts are relayed, so this is not an open
+            # proxy.
+            self.framable_response = True
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            raw_url = (query.get("url") or [""])[0].strip()
+            if not raw_url:
+                return self.send_json(400, {"error": "Missing proxy URL."})
+            try:
+                raw_url = base64.urlsafe_b64decode(raw_url + "=" * (-len(raw_url) % 4)).decode("utf-8")
+            except Exception:
+                pass
+            raw_url = raw_url.strip()
+            parsed = urlparse(raw_url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or not host:
+                return self.send_json(400, {"error": "Invalid proxy URL."})
+            if not host_allowed_for_embed(host):
+                return self.send_json(403, {"error": "Proxy host not allowed."})
+            length_header = self.headers.get("Content-Length")
+            post_data = None
+            if self.command == "POST" and length_header:
+                try:
+                    post_data = self.rfile.read(int(length_header))
+                except (ValueError, OSError):
+                    post_data = None
+            command = [
+                "curl", "-k", "-L", "-sS", "--max-time", "12", "-o", "-",
+                "-w", "\nOVARA_STATUS:%{http_code}\nOVARA_CTYPE:%{content_type}",
+                "-X", self.command,
+                "-H", "User-Agent: " + DEFAULT_USER_AGENT,
+                "-H", "Accept: */*",
+                "-H", "Referer: " + f"{parsed.scheme}://{parsed.netloc}/",
+                "-H", "X-Requested-With: XMLHttpRequest",
+            ]
+            if post_data is not None:
+                command += ["--data-binary", "@-"]
+            command.append(raw_url)
+            try:
+                process = subprocess.run(
+                    command, input=post_data, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, check=False, timeout=15,
+                )
+            except subprocess.TimeoutExpired:
+                return self.send_json(504, {"error": "Embed host timed out."})
+            marker = b"\nOVARA_STATUS:"
+            if marker not in process.stdout:
+                return self.send_json(502, {"error": "Embed host unreachable."})
+            payload, metadata = process.stdout.rsplit(marker, 1)
+            meta_lines = metadata.decode("utf-8", errors="replace").splitlines()
+            try:
+                status = int(meta_lines[0].strip())
+            except (IndexError, ValueError):
+                status = 502
+            ctype = meta_lines[1].strip().split(":", 1)[1] if len(meta_lines) > 1 else "application/json"
+            if not ctype:
+                ctype = "application/json"
+            body = payload
+            # vs_src.php answers {"src": "https://<pool-host>/embed/...?vs=..."}.
+            # The player iframe then navigates DIRECT to that host, where its
+            # own disable-devtool.js kills the frame in automated/slow browsers.
+            # Remember the pool host so /api/embedframe can proxy it, and hand
+            # the page a proxied src instead — the player then loads with the
+            # ad-killer injected and the devtool killer neutered.
+            if "vidsrc.sh" in raw_url and "/vs_src.php" in raw_url and "json" in ctype.lower():
+                try:
+                    vs_json = json.loads(payload.decode("utf-8", errors="replace"))
+                    src_url = vs_json.get("src") if isinstance(vs_json, dict) else None
+                    if isinstance(src_url, str) and src_url.startswith("http"):
+                        remember_dynamic_embed_host(src_url)
+                        host_header = (self.headers.get("Host") or "").strip()
+                        scheme = "https" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else "http"
+                        if host_header:
+                            vs_json["src"] = (
+                                f"{scheme}://{host_header}/api/embedframe?url="
+                                + quote(src_url, safe="")
+                            )
+                            body = json.dumps(vs_json).encode()
+                except (ValueError, AttributeError):
+                    pass
+            self.send_response(status if status else 502)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.write_response(body)
+            return
+
         if path == "/api/catalog/facets":
             view = (catalog_query.get("view") or catalog_query.get("type") or ["live"])[0]
             user = self.current_user()
@@ -6028,16 +6768,14 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 episode_servers = saved_servers
                 provider_servers = saved_servers
             servers = resolve_saved_playback_servers(episode_servers)
-            if not servers and row["content_type"] in ("movie", "series"):
-                # vidsrc.sh resolves to a clean direct HLS playlist (no ads, no
-                # sandbox), so prefer it over handing the client an embed frame.
-                imdb_match = re.search(r"tt\d{5,}", row["servers_json"] or "")
-                if imdb_match:
-                    direct = vidsrc_sh.vidsrc_server(
-                        imdb_match.group(0), row["content_type"], play_se, play_ep
-                    )
-                    if direct:
-                        servers = [direct]
+            if row["content_type"] in ("movie", "series"):
+                # Bandwidth policy: embed-only playback. The vidsrc direct HLS
+                # server would funnel every viewer's bytes through this host
+                # (proxy or transcode); embed iframes stream straight from the
+                # provider with the ad-killer neutralizing overlays, so the
+                # host only serves the tiny HTML shell. Direct/transcode
+                # servers stay available for live channels only.
+                pass
             if servers:
                 return self.send_json(200, {"servers": renumber_playback_servers(servers)})
             if content_is_live_stream(content_id, row["content_type"]):
@@ -7088,7 +7826,16 @@ class OvaraHandler(BaseHTTPRequestHandler):
                     lines.append(line)
             else:
                 resolved = carry_playlist_token(base_url, urljoin(base_url, stripped))
-                if resolved.lower().split("?", 1)[0].endswith((".m3u8", ".m3u")):
+                # vidsrc.sh pool serves variant playlists without an .m3u8
+                # extension (bare /plp/<hash>/<hash> paths). Classify anything
+                # without a known media-segment extension as a playlist so it
+                # is re-fetched and rewritten; a raw playlist served as a
+                # "segment" leaves ffmpeg/hls.js with no decodable streams.
+                path_lower = resolved.lower().split("?", 1)[0]
+                is_playlist = path_lower.endswith((".m3u8", ".m3u")) or not path_lower.endswith(
+                    (".ts", ".jpg", ".jpeg", ".png", ".gif", ".aac", ".mp4", ".m4s", ".mp3", ".webvtt", ".vtt")
+                )
+                if is_playlist:
                     encoded = base64.urlsafe_b64encode(resolved.encode("utf-8")).decode("ascii").rstrip("=")
                     media_url = "/api/media/" + token + "/nested?url=" + quote(encoded, safe="")
                 else:
@@ -7133,6 +7880,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             return self.send_json(502, {"error": str(error)})
         body = strip_jpeg_prepended_bytes(target, body)
+        # vidsrc.sh pool serves variant playlists without an .m3u8 extension,
+        # so the master-proxy classifies them as segments. A segment that is
+        # actually a playlist must be rewritten, or its relative child URLs
+        # resolve against this server and ffmpeg/hls.js get empty segments.
+        if body.lstrip()[:7] == b"#EXTM3U" or body.lstrip()[:7] == b"#EXT-X-":
+            return self.serve_media_proxy(token, source, target)
         content_type = headers.get("Content-Type") or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -7153,9 +7906,12 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 command.extend(["-headers", headers])
             command.extend(["-rw_timeout", "15000000", "-i", source["url"]])
         elif source.get("type") == "hls":
-            # Prefer the upstream HLS URL with headers. Fall back to the local
-            # playlist proxy when that is unavailable. Do not pass ffmpeg options
-            # that are missing on older builds (e.g. extension_picky on Ubuntu 24.04).
+            # Prefer the local playlist proxy: it bakes the upstream JWT into
+            # every rewritten child URL. ffmpeg drops the query string when it
+            # resolves relative playlist children, so pointing it straight at
+            # the upstream URL 401s on every variant ("Empty segment").
+            # Do not pass ffmpeg options that are missing on older builds
+            # (e.g. extension_picky on Ubuntu 24.04).
             upstream = str(source.get("url") or "").strip()
             headers = "".join(f"{key}: {value}\r\n" for key, value in source.get("headers", {}).items())
             command.extend([
@@ -7163,19 +7919,11 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 "-rw_timeout", "15000000", "-live_start_index", "-1", "-fflags", "+nobuffer+genpts",
                 "-analyzeduration", "1000000", "-probesize", "1000000",
             ])
-            if upstream.startswith("https://"):
-                command.extend(["-tls_verify", "0"])
-            if upstream and headers:
-                command.extend(["-headers", headers])
-            if upstream:
-                command.extend([
-                    "-f", "hls", "-allowed_extensions", "ALL",
-                    "-i", upstream,
-                ])
-            else:
-                proxied_source = f"http://127.0.0.1:{self.server.server_port}/api/media/{token}/playlist"
-                command.extend([
-                    "-f", "hls", "-allowed_extensions", "ALL",
+            proxied_source = f"http://127.0.0.1:{self.server.server_port}/api/media/{token}/playlist"
+            command.extend([
+                "-f", "hls", "-allowed_extensions", "ALL",
+                # ffmpeg 8 rejects extensionless/odd segment names by default.
+                "-extension_picky", "0", "-allowed_segment_extensions", "ALL",
                 "-i", proxied_source,
             ])
         else:
@@ -7188,7 +7936,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
         if audio_only:
             command.extend(["-map", "0:a:0"])
             command.extend([
-                "-af", "asetpts=N/SR/TB+0.1/TB",
+                "-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB",
                 "-c:a", "libvorbis", "-b:a", "96k",
             ])
         else:
@@ -7210,7 +7958,7 @@ class OvaraHandler(BaseHTTPRequestHandler):
             ])
             if not video_only and track is None:
                 command.extend([
-                    "-af", "asetpts=N/SR/TB+0.1/TB",
+                    "-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB",
                     "-c:a", "libvorbis", "-b:a", "96k",
                 ])
         command.extend(["-f", "webm", "-live", "1", "-cluster_time_limit", "350"])
@@ -7302,6 +8050,15 @@ class OvaraHandler(BaseHTTPRequestHandler):
                 ".css", ".js", ".woff2",
             ):
                 return self.send_json(404, {"error": "File not found."})
+        elif path.startswith(_EMBED_ASSET_PREFIXES):
+            # Proxied embed pages reference root-relative player assets
+            # (/embed/iframe_player/assets/*.js, /vs_captcha/*.css) that only
+            # exist on the embed host. Relay them so the player's scripts and
+            # styles actually load instead of dying on a JSON 404.
+            origin = last_embed_origin()
+            if origin and host_allowed_for_embed(urlparse(origin).hostname or ""):
+                return self.serve_embed_asset(urljoin(origin + "/", path.lstrip("/")))
+            return self.send_json(404, {"error": "File not found."})
         else:
             return self.send_json(404, {"error": "File not found."})
         if not target.is_file():
@@ -7320,6 +8077,45 @@ class OvaraHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
+
+    def serve_embed_asset(self, url):
+        """Fetch an embed host's static asset and stream it with its real type."""
+        self.framable_response = True
+        command = [
+            "curl", "-k", "-L", "-sS", "--max-time", "12", "-o", "-",
+            "-w", "\nOVARA_STATUS:%{http_code}\nOVARA_CTYPE:%{content_type}",
+            "-H", "User-Agent: " + DEFAULT_USER_AGENT,
+            "-H", "Accept: */*",
+            "-H", "Referer: " + urlparse(url).scheme + "://" + urlparse(url).netloc + "/",
+            url,
+        ]
+        try:
+            process = subprocess.run(
+                command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=False, timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            return self.send_json(504, {"error": "Embed asset timed out."})
+        marker = b"\nOVARA_STATUS:"
+        if marker not in process.stdout:
+            return self.send_json(502, {"error": "Embed asset unreachable."})
+        body, metadata = process.stdout.rsplit(marker, 1)
+        meta_lines = metadata.decode("utf-8", errors="replace").splitlines()
+        try:
+            status = int(meta_lines[0].strip())
+        except (IndexError, ValueError):
+            status = 502
+        ctype = meta_lines[1].strip().split(":", 1)[1] if len(meta_lines) > 1 else ""
+        if not ctype or ctype.startswith(("text/html", "application/json")):
+            # The host answered with an error page; surface our own 404 so the
+            # browser does not try to parse HTML as JS/CSS.
+            return self.send_json(404, {"error": "Embed asset not found."})
+        self.send_response(status if 200 <= status < 400 else 502)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=300")
+        self.end_headers()
+        self.write_response(body)
 
 
 if __name__ == "__main__":

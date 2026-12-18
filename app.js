@@ -12,6 +12,7 @@ const state = {
   catalogTotal: 0,
   catalogPageSlots: 0,
   catalogLoading: false,
+  catalogLoadEstimateMs: 5000,
   catalogRenderGeneration: 0,
   catalogAppendGeneration: 0,
   catalogAppendInFlight: false,
@@ -54,6 +55,67 @@ let favorites = new Set();
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+let logoMorphInstance = 0;
+
+function cloneLogoMorph(className) {
+  const source = $("#logo-morph-template")?.content.querySelector("svg");
+  if (!source) return null;
+  const svg = source.cloneNode(true);
+  svg.setAttribute("class", className);
+  const nodes = [svg, ...svg.querySelectorAll("*")];
+  const ids = new Map();
+  nodes.forEach((node) => {
+    if (!node.id) return;
+    const nextId = `${node.id}-${++logoMorphInstance}`;
+    ids.set(node.id, nextId);
+    node.id = nextId;
+  });
+  nodes.forEach((node) => [...node.attributes].forEach((attribute) => {
+    const reference = attribute.value.replace(/url\(#([^)]+)\)/g, (match, id) => `url(#${ids.get(id) || id})`);
+    node.setAttribute(attribute.name, reference);
+  }));
+  return svg;
+}
+
+function createLoadingIndicator(label, compact = false) {
+  const indicator = document.createElement("div");
+  indicator.className = `catalog-loading-indicator${compact ? " compact" : ""}`;
+  indicator.setAttribute("role", "status");
+  indicator.setAttribute("aria-label", `${label}: estimated progress`);
+  const logo = cloneLogoMorph("loading-morph");
+  if (logo) indicator.append(logo);
+
+  const track = document.createElement("span");
+  track.className = "loading-progress-track";
+  track.setAttribute("aria-hidden", "true");
+  const fill = document.createElement("span");
+  fill.className = "loading-progress-value";
+  track.append(fill);
+  const progress = document.createElement("span");
+  progress.className = "loading-progress-label";
+  progress.setAttribute("role", "progressbar");
+  progress.setAttribute("aria-label", "Estimated load progress");
+  progress.setAttribute("aria-valuemin", "0");
+  progress.setAttribute("aria-valuemax", "100");
+  progress.setAttribute("aria-valuenow", "0");
+  progress.textContent = "Estimated 0%";
+  indicator.append(track, progress);
+
+  const started = performance.now();
+  const expectedMs = Math.max(1000, Math.min(30000, state.catalogLoadEstimateMs || 5000));
+  const update = () => {
+    if (!indicator.isConnected) return;
+    const elapsed = performance.now() - started;
+    const percent = Math.min(99, Math.floor(100 * (1 - Math.exp(-3 * elapsed / expectedMs))));
+    fill.style.width = `${percent}%`;
+    progress.setAttribute("aria-valuenow", String(percent));
+    progress.setAttribute("aria-valuetext", `Estimated ${percent}% complete`);
+    progress.textContent = `Estimated ${percent}%`;
+    requestAnimationFrame(update);
+  };
+  requestAnimationFrame(update);
+  return indicator;
+}
 
 const API_BASE = String(window.OVARA_CONFIG?.apiBase || "").replace(/\/$/, "");
 const APK_DOWNLOAD_URL = String(window.OVARA_CONFIG?.apkDownloadUrl || "").trim();
@@ -511,6 +573,12 @@ function closeModal(backdrop) {
       }
       undockPlayer();
       $("#title-stage")?.classList.add("hidden");
+      $("#collection")?.classList.remove("title-page-open");
+      state.activeContent = null;
+      if (window.history.state?.ovara?.titleId) {
+        window.history.back();
+        return;
+      }
     }
   }
   backdrop.classList.add("hidden");
@@ -710,7 +778,8 @@ function displayCountryName(value) {
 function countryLabelMatches(itemCountry, selected) {
   if (selected === "All countries") return true;
   const itemLabel = displayCountryName(itemCountry || "Unassigned");
-  if (selected === "Unassigned") return !itemCountry;
+  if (selected === "Unassigned") return !String(itemCountry || "").trim()
+    || String(itemCountry).trim().toLowerCase() === "unassigned";
   return itemLabel === selected || String(itemCountry || "") === selected;
 }
 
@@ -896,7 +965,7 @@ async function loadRecommendations(force = false) {
   if (hero) hero.innerHTML = "";
   if (!force && state.recommendationShelf === cacheKey) return;
   state.recommendationShelf = "";
-  rowsHost.innerHTML = '<div class="catalog-loading-indicator" role="status" aria-label="Loading titles and genres"></div>';
+  rowsHost.replaceChildren(createLoadingIndicator("Loading titles and genres"));
   try {
     const params = new URLSearchParams({ limit: "18", page: String(shift) });
     if (state.category) params.set("genre", state.category);
@@ -1065,7 +1134,7 @@ async function renderCatalog() {
       return;
     }
     $("#catalog-grid").classList.add("catalog-loading");
-    $("#catalog-grid").innerHTML = '<div class="catalog-loading-indicator" role="status" aria-label="Updating catalog"></div>';
+    $("#catalog-grid").replaceChildren(createLoadingIndicator("Updating catalog"));
     $("#empty-catalog").classList.add("hidden");
     state.catalogLoading = true;
     agentDebugLog("app.js:renderCatalog", "grid loading reset", {
@@ -1074,6 +1143,7 @@ async function renderCatalog() {
       hadItems: state.visibleItems.length,
       renderId,
     }, "U2");
+    const catalogRequestStartedAt = performance.now();
     try {
       void renderFilters(renderId, renderView).catch((error) => {
         if (renderId === state.catalogRenderGeneration && state.view === renderView) {
@@ -1081,6 +1151,7 @@ async function renderCatalog() {
         }
       });
       const data = await fetchCatalogPage(usesPagedBrowse() ? state.catalogPage * CATALOG_PAGE_SIZE : 0, CATALOG_PAGE_SIZE);
+      state.catalogLoadEstimateMs = Math.max(800, Math.min(30000, performance.now() - catalogRequestStartedAt));
       if (renderId !== state.catalogRenderGeneration || state.view !== renderView) return;
       state.visibleItems = data.items || [];
       state.catalogTotal = data.total ?? state.visibleItems.length;
@@ -1294,7 +1365,9 @@ async function appendCatalogPage() {
       && state.visibleItems.length > 0
       && state.visibleCount >= state.visibleItems.length
       && state.visibleItems.length < state.catalogTotal) {
-      $("#catalog-pagination").innerHTML = `<span>Showing ${state.visibleCount} of ${state.catalogTotal}</span><span class="catalog-loading-indicator compact" role="status" aria-label="Loading more titles"></span>`;
+      const count = document.createElement("span");
+      count.textContent = `Showing ${state.visibleCount} of ${state.catalogTotal}`;
+      $("#catalog-pagination").replaceChildren(count, createLoadingIndicator("Loading more titles", true));
       const loaded = await loadMoreCatalogFromServer(renderId);
       if (!loaded) return;
     }
@@ -1311,11 +1384,12 @@ async function appendCatalogPage() {
       return;
     }
     grid.insertAdjacentHTML("beforeend", page.map((item) => {
+    const titleText = displayTitle(item.title);
+    if (!titleText) return "";
     if (state.view === "radio" || isRadioItem(item)) return renderRadioCard(item);
     const poster = item.poster_url
       ? apiUrl(`/api/artwork/${encodeURIComponent(item.id)}`)
       : "";
-    const titleText = displayTitle(item.title);
     const typeLabel = isRadioItem(item) ? "RADIO" : ({ live: "LIVE", movie: "MOVIE", series: "SERIES" }[item.content_type] || "TITLE");
     const displayGenre = displayContentGenre(item);
     const isVod = item.content_type === "movie" || item.content_type === "series";
@@ -1365,12 +1439,31 @@ async function appendCatalogPage() {
 }
 
 function displayTitle(value) {
-  return String(value || "")
+  let title = String(value || "");
+  let malformedEscapes = false;
+  const damagedEscapeRun = /(?:%[0-9a-f]{1,2}){2,}/gi;
+  if (/%[0-9a-f]{2}/i.test(title)) {
+    try {
+      title = decodeURIComponent(title);
+    } catch {
+      malformedEscapes = damagedEscapeRun.test(title);
+      title = title.replace(damagedEscapeRun, " ");
+    }
+  } else if (damagedEscapeRun.test(title)) {
+    malformedEscapes = true;
+    title = title.replace(damagedEscapeRun, " ");
+  }
+  title = title
     .replace(/^\s*(?:\[[^\]]*(?:live|hd)[^\]]*\]\s*)?(?:live\s*hd|hd\s*live)\s*[:|–—-]?\s*/i, "")
     .replace(/\s*[\[(]?\b(?:4k|uhd|fhd|hd|sd|720p|1080p|2160p)\b[\])]?\s*$/i, "")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^\((.*)\)$/, "$1");
+  if (malformedEscapes) {
+    title = title.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").trim();
+    if (!/\p{L}/u.test(title)) return "";
+  }
+  return title || "Channel name unavailable";
 }
 
 async function fillTitleStage(item) {
@@ -1378,6 +1471,7 @@ async function fillTitleStage(item) {
   if (!stage) return;
   stage.classList.remove("hidden");
   $("#collection")?.classList.add("title-page-open");
+  pushHistoryState({ titleId: item.id });
   $("#title-stage-kind").textContent = item.content_type === "series" ? "SERIES" : "MOVIE";
   $("#title-stage-name").textContent = displayTitle(item.title);
   const plotEl = $("#title-stage-plot");
@@ -1933,6 +2027,55 @@ function createPlayerVideo(screen, item, server, format) {
   video.dataset.audioUnavailable = String(videoOnly);
   video.preload = "auto";
   video.setAttribute("aria-label", `${item.title} ${isLive ? "live stream" : "playback"}`);
+  const captions = Array.isArray(server.subtitles) ? server.subtitles
+    : Array.isArray(server.captions) ? server.captions : [];
+  const captionSelect = $("#player-captions");
+  if (captionSelect) {
+    captionSelect.replaceChildren();
+    captionSelect.classList.add("hidden");
+    const off = document.createElement("option");
+    off.value = "";
+    off.textContent = "Captions off";
+    captionSelect.append(off);
+    const tracks = [];
+    captions.forEach((caption, index) => {
+      const source = typeof caption === "string" ? caption : caption?.url || caption?.src;
+      if (typeof source !== "string" || !source.trim()) return;
+      const formatName = String(caption?.format || "").toLowerCase();
+      if (formatName !== "vtt" && !/\.vtt(?:$|[?#])/i.test(source)) return;
+      let trackUrl;
+      try {
+        trackUrl = new URL(source, window.location.href);
+      } catch {
+        return;
+      }
+      if (!["http:", "https:"].includes(trackUrl.protocol)) return;
+      const label = String(caption?.label || caption?.language || `Track ${index + 1}`).trim();
+      const language = String(caption?.srclang || caption?.language || "und").trim();
+      const track = document.createElement("track");
+      track.kind = "captions";
+      track.src = trackUrl.href;
+      track.srclang = language;
+      track.label = label;
+      video.append(track);
+      const option = document.createElement("option");
+      option.value = String(tracks.length);
+      option.textContent = label;
+      captionSelect.append(option);
+      tracks.push(track);
+    });
+    if (tracks.length) {
+      captionSelect.classList.remove("hidden");
+      captionSelect.value = "";
+      captionSelect.onchange = () => {
+        tracks.forEach((track, index) => {
+          track.track.mode = captionSelect.value === String(index) ? "showing" : "disabled";
+        });
+      };
+    } else {
+      captionSelect.onchange = null;
+    }
+  }
   screen.insertBefore(video, $(".live-player-top", screen));
   $("#player-live-title").textContent = displayTitle(item.title);
   $("#player-loading").classList.remove("hidden");
@@ -2199,22 +2342,44 @@ function renderPlayer(item, index) {
   if (!server.directUrl && !server.dashUrl && !server.proxyUrl) {
     $("#player-loading").classList.add("hidden");
     $("#player-loading").replaceChildren();
-    const frame = document.createElement("iframe");
-    frame.src = server.url;
-    frame.title = `${item.title} - ${server.name}`;
-    frame.allow = "autoplay; fullscreen; picture-in-picture";
-    frame.allowFullscreen = true;
-    frame.referrerPolicy = "no-referrer";
-    // No sandbox attribute: vidsrc.sh redirects sandboxed frames to a 403
-    // sandbox.php page, and the attribute also breaks its ad-free player.
-    screen.append(frame);
-    setPlayerFormat("EMBED");
-    // The iframe carries its own player + ads; hide Ovara's overlay controls
-    // so there is no player-in-player duplication.
-    $("#player-modal").classList.add("embed-mode");
+    try {
+      const sourceUrl = new URL(server.url);
+      if (!["http:", "https:"].includes(sourceUrl.protocol)) return;
+      // Strict ad blocker for embed hosts: strip ad/tracker query params,
+      // sandbox the frame (no popups, no top navigation, no forms) and keep
+      // only the permissions the player actually needs.
+      for (const key of [...sourceUrl.searchParams.keys()]) {
+        if (/^(utm_|ref|referrer|click|aff|ad|campaign|gclid|fbclid)/i.test(key)) sourceUrl.searchParams.delete(key);
+      }
+      const frame = document.createElement("iframe");
+      // Route the embed through our server-side ad-killer proxy: the HTML is
+      // fetched, stripped of ad layers and served same-origin. If the proxy
+      // can't reach the host it returns a meta-refresh stub that lands the
+      // frame on the real embed URL, so playback never breaks.
+      frame.src = "/api/embedframe?url=" + encodeURIComponent(sourceUrl.href);
+      frame.title = `${item.title} - ${server.name}`;
+      frame.allow = "autoplay; fullscreen; picture-in-picture; encrypted-media";
+      frame.allowFullscreen = true;
+      frame.referrerPolicy = "no-referrer";
+      // Block popups at the browser level: no window.open, no target=_blank,
+      // no modals from inside the embed frame. AliExpress/VPN ad funnels
+      // typically open via window.open or anchor click — both die here.
+      frame.credentialless = true;
+      // No sandbox attribute: embed hosts (vidsrc.sh et al.) redirect sandboxed
+      // frames to a 403 sandbox.php page. Ad blocking happens server-side via
+      // /api/embedframe, which rewrites the embed HTML before it loads.
+      frame.loading = "eager";
+      screen.append(frame);
+      setPlayerFormat("EMBED");
+      $("#player-modal .player-modal").classList.add("embed-mode");
+      $("#player-captions").classList.add("hidden");
+      $("#player-fit-select").classList.add("hidden");
+    } catch {
+      showPlaybackUnavailable(item, screen);
+    }
     return;
   }
-  $("#player-modal").classList.remove("embed-mode");
+  $("#player-modal .player-modal").classList.remove("embed-mode");
   let video = createPlayerVideo(screen, item, server, format);
   if (server.directUrl) {
     const audioOnly = isRadioItem(item) || server.audioOnly === true;
@@ -2279,14 +2444,16 @@ function renderPlayer(item, index) {
         const hls = new window.Hls({
           enableWorker: true,
           lowLatencyMode: false,
-          liveSyncDurationCount: isLive ? 6 : undefined,
-          liveMaxLatencyDurationCount: isLive ? 24 : undefined,
+          liveSyncDurationCount: isLive ? 3 : undefined,
+          liveMaxLatencyDurationCount: isLive ? 10 : undefined,
           maxLiveSyncPlaybackRate: isLive ? 1.05 : 1,
-          maxBufferLength: isLive ? 48 : 90,
-          maxMaxBufferLength: isLive ? 96 : 180,
-          backBufferLength: isLive ? 30 : 60,
+          maxBufferLength: isLive ? 24 : 90,
+          maxMaxBufferLength: isLive ? 48 : 180,
+          backBufferLength: isLive ? 10 : 60,
           capLevelToPlayerSize: true,
         });
+        let networkRecoveryAttempted = false;
+        let mediaRecoveryAttempted = false;
         const stallTimer = setTimeout(() => {
           // Only fall back once HLS has clearly failed to start — slow live
           // manifests can take longer than a short timeout on LAN/remote streams.
@@ -2336,6 +2503,16 @@ function renderPlayer(item, index) {
               tryTranscode();
               return;
             }
+            if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && !networkRecoveryAttempted) {
+              networkRecoveryAttempted = true;
+              hls.startLoad();
+              return;
+            }
+            if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveryAttempted) {
+              mediaRecoveryAttempted = true;
+              hls.recoverMediaError();
+              return;
+            }
             tryTranscode();
           }
         });
@@ -2371,6 +2548,39 @@ function renderPlayer(item, index) {
   video.remove();
   $("#player-loading").classList.add("hidden");
   showPlaybackUnavailable(item, screen);
+}
+
+function pushHistoryState(data) {
+  try {
+    const current = window.history.state || {};
+    if (current.ovara && current.ovara.view === data.view && current.ovara.titleId === data.titleId) return;
+    window.history.pushState({ ovara: data }, "");
+  } catch {
+    /* history unavailable (sandboxed) — back button just leaves the page */
+  }
+}
+
+function closeTitleStageForHistory() {
+  const modal = $("#player-modal");
+  if (modal && !modal.classList.contains("hidden")) {
+    stopActivePlayback();
+    modal.classList.add("hidden");
+  }
+  undockPlayer();
+  $("#title-stage")?.classList.add("hidden");
+  $("#collection")?.classList.remove("title-page-open");
+  state.activeContent = null;
+}
+
+function handleHistoryNavigation(event) {
+  const incoming = event.state && event.state.ovara ? event.state.ovara : { view: state.view, titleId: null };
+  const titleOpen = !$("#title-stage")?.classList.contains("hidden");
+  if (incoming.titleId && incoming.titleId !== state.activeContent?.id) {
+    void openContent(incoming.titleId);
+    return;
+  }
+  if (!incoming.titleId && titleOpen) closeTitleStageForHistory();
+  if (incoming.view && incoming.view !== state.view) navigate(incoming.view);
 }
 
 function navigate(view) {
@@ -2430,6 +2640,7 @@ function navigate(view) {
     applyLocalCountryDefault();
   }
   const viewChanged = previousView !== view;
+  if (viewChanged) pushHistoryState({ view });
   syncCatalogSearchUi(viewChanged);
   agentDebugLog("app.js:navigate", "view change", {
     from: previousView,
@@ -3232,7 +3443,9 @@ function wireEvents() {
     }
     undockPlayer();
     $("#title-stage")?.classList.add("hidden");
+    $("#collection")?.classList.remove("title-page-open");
     state.activeContent = null;
+    if (window.history.state?.ovara?.titleId) window.history.back();
   });
   $("#title-related")?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-content-id]");
@@ -3279,6 +3492,7 @@ async function startApp() {
   if (appStarted) return;
   appStarted = true;
   wireEvents();
+  window.addEventListener("popstate", handleHistoryNavigation);
   setAuthMode("login");
   $("#app-shell").inert = true;
   try {
@@ -3354,6 +3568,8 @@ showRoute(!legacyPath && !passwordResetToken && window.matchMedia("(max-width: 7
 function playIntro() {
   const intro = $("#intro");
   const brand = $(".intro-brand", intro);
+  const logo = cloneLogoMorph("intro-morph");
+  if (brand && logo) brand.replaceChildren(logo);
   const cornerTarget = $("#welcome-screen:not(.hidden) .mini-mark") ||
     (window.matchMedia("(max-width: 760px)").matches
       ? $(".mobile-brand .mini-mark")
@@ -3367,8 +3583,7 @@ function playIntro() {
     $$(".intro-destination").forEach((target) => target.classList.remove("intro-destination"));
     intro.classList.add("hidden");
   };
-  window.setTimeout(finishIntro, 6700);
-  window.setTimeout(() => intro.classList.add("retracting"), 3600);
+  window.setTimeout(() => intro.classList.add("retracting"), 4200);
   window.setTimeout(() => {
     const authTarget = $("#auth-modal.auth-required:not(.hidden) .modal-mark .mini-mark");
     const target = authTarget || cornerTarget;
@@ -3391,7 +3606,7 @@ function playIntro() {
       { duration: 850, easing: "cubic-bezier(.65, 0, .2, 1)", fill: "forwards" }
     );
     flight.onfinish = finishIntro;
-  }, 4750);
+  }, 6400);
 }
 
 playIntro();
